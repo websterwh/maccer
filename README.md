@@ -1,54 +1,44 @@
 # Maccer
 
-A lightweight, native macOS input remapper. The first version converts Control-click into Command-click, with no third-party runtime dependencies, root privileges, drivers, or keyboard event monitoring.
-
-## Features
-
-- Control + primary click → Command + primary click (including Shift).
-- Supports primary clicks from both trackpads and mice; no device grabbing.
-- Choose any installed applications, or apply remapping system-wide. No hard-coded browser list.
-- Ordinary clicks, secondary clicks, keyboard shortcuts, and Control-Option / Control-Command clicks are untouched.
-- Menu bar controls, persistent preferences, and optional launch at login.
-
-Requires macOS 13 Ventura or later (including Sonoma). The app is built for Apple Silicon and Intel.
+A lightweight native macOS input remapper with no third-party runtime dependencies or privileged drivers. macOS 13+; universal Apple Silicon and Intel builds.
 
 ## Install
 
-Download the Maccer-macOS-universal artifact from a successful GitHub Actions build, extract Maccer.zip, and move Maccer.app to Applications. Alternatively, build from source:
+Download the Maccer-macOS-universal artifact from a successful GitHub Actions run, extract both ZIP layers, and move Maccer.app into Applications. Launch it and grant Accessibility access. If the event tap is unavailable, check Input Monitoring and reopen the app. The app is ad-hoc signed, not notarized; rebuilding may require renewing permission. The menu hides the permission request when it is granted.
+
+Build locally using Apple's Swift toolchain:
 
 ```sh
-git clone https://github.com/websterwh/maccer.git
-cd maccer
 ./scripts/build-app.sh
 open dist/Maccer.app
 ```
 
-The build requires Apple's Swift toolchain / Xcode command-line tools. For a native-only local build, use MACCER_NATIVE_ONLY=1 ./scripts/build-app.sh.
+Set MACCER_NATIVE_ONLY=1 for a native-only build. The build generates a native ICNS icon and signs the bundle.
 
-On first launch, grant Maccer access under System Settings → Privacy & Security → Accessibility. Then open its menu and select **Retry Event Tap** (or restart the app). If macOS still blocks the tap, check Input Monitoring and restart. The build is ad-hoc signed, not notarized; macOS may require explicit approval. Rebuilding can require renewing Accessibility permission.
+## Settings
 
-## Application scope
+Open the menu bar icon → Settings. Create a rule by selecting a key/button or recording a shortcut in the capture area. Select one or more output actions and optional conditions. A rule with no conditions applies system-wide. Use the application picker to include or exclude apps. Dragging is not needed: use the up/down buttons to reorder. First matching enabled rule wins.
 
-Open the Maccer menu and choose **Apply to → Selected applications only** (the default), then **Add applications…** to select one or more .app bundles. Firefox, Finder, or any other application can be selected. The initial list is empty, so no clicks are remapped until you add an application or choose **System-wide**.
+The existing Ctrl-click → Cmd-click shortcut and its independently configured application scope remain available from the menu bar. Custom rules take precedence over that shortcut. The menu's Enable remapping toggle pauses both.
 
-Use **Remove application** to edit the saved list. Switching to system-wide mode keeps the list for later; switching back restores it. Application names and bundle identifiers are stored locally in UserDefaults.
+Launch at login uses SMAppService. If macOS refuses registration, an explicitly approved per-user LaunchAgent can open the installed app at the next login. Disable via the same menu. The fallback stores the app's current path, so disable/re-enable after moving the app.
 
-## Design
+## Import and export
 
-- MaccerCore: platform-independent click gesture state and application scope policy.
-- Maccer: AppKit menu and a Core Graphics active session event tap. It edits the existing event instead of reposting it. Only primary mouse down, up and drag are subscribed to.
-- Future remapping rules can build on this separation. Device-specific keyboard mapping, modifier-only rules, layers and virtual HID support are not part of this version. Full Karabiner parity may require a separate lower-level backend.
+Import one or more Karabiner complex-modification JSON files, or a Maccer native JSON rule array. Imported entries are disabled initially; inspect them, adjust their order, then enable individually or in bulk. Shell actions require confirmation before enabling. Import reports skipped unsupported entries and never executes commands. Native export is a JSON array; the same data lives at ~/Library/Application Support/Maccer/rules.json. No user configuration is sent anywhere.
+
+Supported:
+- Basic keyboard and mouse button shortcuts, required/optional modifiers, multiple output actions, and key repeat.
+- Frontmost app include/exclude regex conditions on bundle ID or path.
+- Variables, Finder focused-element role checks, and the specific non-text expression used by Windows Keyboard for Mac.
+- Application opening, shell commands, and command-key tap-alone actions.
+- Spotlight and Mission Control use Command+Space and Control+Up respectively (requires those macOS shortcuts to be enabled).
+- Print Screen is treated as F13 (the usual macOS event translation; hardware varies).
+
+Limitations: Core Graphics is not a HID driver. Physical left/right modifiers in combinations are normalized to their generic equivalents; command tap-alone is tracked by side, but lazy modifier behavior is not emulated. Media keys, hardware power keys, arbitrary Karabiner expressions, device-specific rules, and modifier-only replacements are not supported. F-key handling depends on which events macOS delivers; some reserved shortcuts and Secure Input may bypass the event tap. Application scoping uses the frontmost app, not window hit testing. The Maccer editor itself is excluded from remapping for safe editing. Do not run overlapping keyboard rules in both Maccer and Karabiner during testing.
+
+Imported rule sets may overlap. In particular, Windows-style shortcut packs can conflict with each other, and a direct Cmd+V rule can conflict with other mappings. Review priority rather than enabling every pack blindly. Generated output does not recursively trigger rules.
 
 ## Verification
 
-Run swift test for gesture-policy tests. The macOS CI also builds and verifies the universal app bundle. Manual tests on real hardware are still required:
-
-1. Add Firefox or Safari to the selected applications list. In that browser, Control-click a link using physical click and tap-to-click. Both should open a new tab.
-2. Control-Shift-click should match Command-Shift-click behavior.
-3. Release Control before releasing the primary button; the mapped gesture should stay consistent.
-4. Ordinary clicks and two-finger secondary clicks should work unchanged.
-5. Finder Control-click should remain unchanged unless Finder is selected.
-6. Add and remove an app, switch to system-wide and back, and restart Maccer to verify that scope and selections persist.
-7. Verify operation alongside Karabiner and after sleep/wake.
-
-The selected-application decision uses the frontmost application at the start of a click, not window hit testing. An inactive application's first click may not be remapped. This version observes logical modifiers after upstream remappers; it cannot distinguish a physical Control key remapped to another modifier. If a particular system produces a secondary mouse event instead of a Control-modified primary event, Maccer intentionally leaves it alone to preserve real right-clicks.
+Run swift test. CI compiles, tests, verifies architectures and signs the app before uploading a ZIP. Manual checks on Sonoma: physical and tap-to-click, Ctrl+Shift+click, regular and secondary clicks, app scopes, keyboard copy/paste and repeats, recording, Finder text vs file focus, command tap, launch at login, and coexistence with Karabiner.

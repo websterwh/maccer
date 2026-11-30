@@ -243,7 +243,7 @@ final class EventTap {
         }
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
         if type == .flagsChanged {
-            if !taps.isEmpty || !index.isEmpty {
+            if !taps.isEmpty || (enabled && index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
                 handleModifier(event, app: NSWorkspace.shared.frontmostApplication)
             }
             return event
@@ -269,6 +269,8 @@ final class EventTap {
             return event
         }
         guard phase == .down, enabled else { return event }
+        let legacyClick = stroke.kind == "mouse" && stroke.code == 0 && stroke.modifiers & Modifiers.control != 0
+        guard legacyClick || index[key] != nil else { return event }
         let app = NSWorkspace.shared.frontmostApplication
         // Never remap the editor itself; the shortcut recorder receives real input.
         guard app?.bundleIdentifier != Bundle.main.bundleIdentifier else { return event }

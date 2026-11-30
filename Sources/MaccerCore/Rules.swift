@@ -69,7 +69,7 @@ public struct RemapRule: Codable, Identifiable, Equatable {
     public var conditions: [Condition] = []
     public var actions: [Action]
     public var alone: [Action] = []
-    public var aloneTimeout: Double = 0.25
+    public var aloneTimeout: Double = 1.0
     public init(title: String, input: Stroke, actions: [Action]) {
         self.title = title; self.input = input; self.actions = actions
     }
@@ -152,7 +152,7 @@ public enum RuleImporter {
         rule.alone = try (m["to_if_alone"] as? [Object] ?? []).map(action)
         if let p = m["parameters"] as? Object {
             guard Set(p.keys).isSubset(of: ["basic.to_if_alone_timeout_milliseconds"]) else { throw RuleError.invalid("Unsupported timing parameters") }
-            rule.aloneTimeout = (p["basic.to_if_alone_timeout_milliseconds"] as? Double ?? 250) / 1000
+            rule.aloneTimeout = (p["basic.to_if_alone_timeout_milliseconds"] as? Double ?? 1000) / 1000
         }
         return rule
     }

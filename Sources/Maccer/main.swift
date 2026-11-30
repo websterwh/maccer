@@ -4,6 +4,7 @@ import ServiceManagement
 import UniformTypeIdentifiers
 import MaccerCore
 import SwiftUI
+import Darwin
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tap = EventTap()
@@ -19,6 +20,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let scopeMenu = NSMenu(title: "Apply to")
     private var selectedApps: [String: String] = [:]
     private let login = NSMenuItem(title: "Launch at login", action: #selector(toggleLogin), keyEquivalent: "")
+    private let loginSettings = NSMenuItem(title: "Open Login Items Settings", action: #selector(openLoginSettings), keyEquivalent: "")
+    private var loginAgent: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/com.websterwh.maccer.login.plist")
+    }
+    private var fallbackLoginEnabled: Bool { FileManager.default.fileExists(atPath: loginAgent.path) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         defaults.register(defaults: ["enabled": true, "systemWide": false])
@@ -44,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(scopeItem)
         login.target = self
         menu.addItem(login)
+        loginSettings.target = self
+        menu.addItem(loginSettings)
         menu.addItem(.separator())
         add("Settings…", #selector(showSettings), to: menu, key: ",")
         permission.target = self
@@ -92,12 +101,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         enabled.state = tap.enabled ? .on : .off
-        scopeItem.title = tap.scope.systemWide ? "Apply to: System-wide" : "Apply to: Selected apps (\(selectedApps.count))"
+        scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
         rebuildScopeMenu()
         permission.isHidden = AXIsProcessTrusted()
         retry.isHidden = !AXIsProcessTrusted() || tap.isRunning
-        login.state = SMAppService.mainApp.status == .enabled ? .on : (SMAppService.mainApp.status == .requiresApproval ? .mixed : .off)
+        let nativeStatus = SMAppService.mainApp.status
+        login.state = fallbackLoginEnabled || nativeStatus == .enabled ? .on : (nativeStatus == .requiresApproval ? .mixed : .off)
+        login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
         login.isEnabled = true
+        loginSettings.isHidden = nativeStatus != .requiresApproval
         statusItem.button?.toolTip = "Maccer: " + status.title
     }
 
@@ -233,26 +245,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func openLoginSettings() { SMAppService.openSystemSettingsLoginItems() }
+
     @objc private func toggleLogin() {
-        do {
-            let service = SMAppService.mainApp
-            if service.status == .requiresApproval {
-                SMAppService.openSystemSettingsLoginItems()
-            } else if service.status == .enabled {
-                try service.unregister()
-            } else {
+        let service = SMAppService.mainApp
+        if fallbackLoginEnabled || service.status == .enabled || service.status == .requiresApproval {
+            do {
+                if service.status == .enabled || service.status == .requiresApproval {
+                    try service.unregister()
+                }
+                if fallbackLoginEnabled {
+                    try FileManager.default.removeItem(at: loginAgent)
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                    process.arguments = ["bootout", "gui/\(getuid())/com.websterwh.maccer.login"]
+                    process.standardOutput = FileHandle.nullDevice
+                    process.standardError = FileHandle.nullDevice
+                    try? process.run()
+                }
+            } catch { showLoginError(error) }
+        } else {
+            do {
                 try service.register()
-                if service.status == .requiresApproval {
-                    SMAppService.openSystemSettingsLoginItems()
+                if service.status == .requiresApproval { openLoginSettings() }
+                if service.status == .notFound || service.status == .notRegistered {
+                    throw RuleError.invalid("The native login service did not register.")
+                }
+            } catch {
+                // Some ad-hoc signed builds are not recognized by SMAppService.
+                // Offer a transparent per-user login agent, never install silently.
+                let alert = NSAlert()
+                alert.messageText = "Native login item unavailable"
+                alert.informativeText = error.localizedDescription + "\n\nMaccer can instead create a per-user LaunchAgent that opens this copy at your next login. Install Maccer.app in a permanent location (preferably /Applications) first."
+                alert.addButton(withTitle: "Use LaunchAgent")
+                alert.addButton(withTitle: "Cancel")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    do {
+                        if service.status == .enabled || service.status == .requiresApproval { try service.unregister() }
+                        let path = Bundle.main.bundlePath
+                        guard path.hasSuffix(".app"), !path.contains("/AppTranslocation/"), !path.hasPrefix("/Volumes/") else {
+                            throw RuleError.invalid("Move Maccer.app into Applications and launch that copy first.")
+                        }
+                        let agent: [String: Any] = [
+                            "Label": "com.websterwh.maccer.login",
+                            "ProgramArguments": ["/usr/bin/open", "-a", path],
+                            "RunAtLoad": true,
+                            "LimitLoadToSessionType": "Aqua"
+                        ]
+                        try FileManager.default.createDirectory(at: loginAgent.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        let data = try PropertyListSerialization.data(fromPropertyList: agent, format: .xml, options: 0)
+                        try data.write(to: loginAgent, options: .atomic)
+                    } catch { showLoginError(error) }
                 }
             }
-        } catch {
-            let alert = NSAlert()
-            alert.messageText = "Could not change launch at login"
-            alert.informativeText = error.localizedDescription + "\n\nMove Maccer.app to /Applications, launch that copy, then try again. You can also add Maccer in System Settings → General → Login Items."
-            alert.runModal()
         }
         refreshMenu()
+    }
+
+    private func showLoginError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "Could not change launch at login"
+        alert.informativeText = error.localizedDescription
+        alert.runModal()
     }
 
     @objc private func quit() { NSApplication.shared.terminate(nil) }
