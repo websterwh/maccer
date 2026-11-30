@@ -8,6 +8,9 @@ import Darwin
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tap = EventTap()
+    private let diagnosticToggle = NSMenuItem(title: "Start diagnostics…", action: #selector(toggleDiagnostics), keyEquivalent: "")
+    private let diagnosticExport = NSMenuItem(title: "Review / export report…", action: #selector(exportDiagnostics), keyEquivalent: "")
+    private let diagnosticClear = NSMenuItem(title: "Discard report", action: #selector(clearDiagnostics), keyEquivalent: "")
     private let ruleStore = RuleStore()
     private var settingsWindow: NSWindow?
     private let permission = NSMenuItem(title: "Request Accessibility Permission", action: #selector(requestPermission), keyEquivalent: "")
@@ -59,6 +62,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         retry.target = self
         menu.addItem(permission)
         menu.addItem(retry)
+        let diagnosticItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
+        let diagnosticMenu = NSMenu(title: "Diagnostics")
+        diagnosticMenu.autoenablesItems = false
+        for item in [diagnosticToggle, diagnosticExport, diagnosticClear] {
+            item.target = self
+            diagnosticMenu.addItem(item)
+        }
+        diagnosticItem.submenu = diagnosticMenu
+        menu.addItem(diagnosticItem)
+        tap.diagnostics.onChange = { [weak self] in self?.refreshMenu() }
         menu.addItem(.separator())
         add("Quit Maccer", #selector(quit), to: menu, key: "q")
         statusItem.menu = menu
@@ -110,16 +123,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
         login.isEnabled = true
         loginSettings.isHidden = nativeStatus != .requiresApproval
-        statusItem.button?.toolTip = "Maccer: " + status.title
+        diagnosticToggle.title = tap.diagnostics.active ? "Stop diagnostics" : "Start diagnostics…"
+        diagnosticExport.isEnabled = tap.diagnostics.hasSession
+        diagnosticClear.isEnabled = tap.diagnostics.hasSession
+        statusItem.button?.image = NSImage(systemSymbolName: tap.diagnostics.active ? "record.circle" : "cursorarrow.click", accessibilityDescription: tap.diagnostics.active ? "Maccer diagnostics recording" : "Maccer")
+        statusItem.button?.image?.isTemplate = true
+        statusItem.button?.toolTip = tap.diagnostics.active ? "Maccer: diagnostics recording (2 min maximum)" : "Maccer: " + status.title
     }
+
+    @objc private func toggleDiagnostics() {
+        if tap.diagnostics.active { tap.diagnostics.stop(); return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let alert = NSAlert()
+            alert.messageText = "Start temporary diagnostics?"
+            alert.informativeText = "Records shortcut codes, modifiers, app IDs and rule decisions for up to two minutes in memory. Avoid typing passwords or private text while testing. Unmodified keys not used by rules are omitted by default. Nothing is uploaded. Starting replaces the previous report."
+            let full = NSButton(checkboxWithTitle: "Include all key codes (for missing key troubleshooting)", target: nil, action: nil)
+            full.frame = NSRect(x: 0, y: 0, width: 390, height: 24)
+            alert.accessoryView = full
+            alert.addButton(withTitle: "Start")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let info = Bundle.main.infoDictionary
+            let arch: String
+            #if arch(arm64)
+            arch = "arm64"
+            #else
+            arch = "x86_64"
+            #endif
+            let header = """
+            Version: \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))
+            macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)
+            Architecture: \(arch)
+            Accessibility: \(AXIsProcessTrusted())
+            Event tap: \(self.tap.isRunning)
+            Remapping enabled: \(self.tap.enabled)
+            Rules: \(self.ruleStore.rules.filter(\.enabled).count) enabled / \(self.ruleStore.rules.count)
+            Ctrl-click scope: \(self.tap.scope.systemWide ? "system-wide" : "selected apps (\(self.selectedApps.count))")
+            Native login status: \(SMAppService.mainApp.status.rawValue)
+            LaunchAgent present: \(self.fallbackLoginEnabled)
+            """
+            self.tap.diagnostics.start(header: header, includeUnmodified: full.state == .on)
+        }
+    }
+
+    @objc private func exportDiagnostics() {
+        DispatchQueue.main.async { [weak self] in self?.tap.diagnostics.previewAndSave() }
+    }
+    @objc private func clearDiagnostics() { tap.diagnostics.clear() }
 
     @objc private func toggleEnabled() {
         tap.enabled.toggle()
+        tap.diagnostics.log("remapping enabled: \(tap.enabled)")
         defaults.set(tap.enabled, forKey: "enabled")
         refreshMenu()
     }
 
     private func updateScope() {
+        tap.diagnostics.log("Ctrl-click scope changed")
         tap.scope = ApplicationScope(
             systemWide: defaults.bool(forKey: "systemWide"),
             identifiers: Set(selectedApps.keys)

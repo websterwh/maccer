@@ -6,10 +6,12 @@ import MaccerCore
 /// All input state is owned by the main run loop. Synthetic events carry a
 /// private marker so the remapper never applies its own rules recursively.
 final class EventTap {
+    let diagnostics = Diagnostics()
     var enabled = true
     var scope = ApplicationScope(systemWide: false, identifiers: [])
     var rules: [RemapRule] = [] {
         didSet {
+            diagnostics.log("rules updated: \(rules.filter(\.enabled).count) enabled / \(rules.count)")
             index = Dictionary(grouping: rules.filter(\.enabled).map(CompiledRule.init)) {
                 Stroke(kind: $0.rule.input.kind, code: $0.rule.input.code)
             }
@@ -52,7 +54,7 @@ final class EventTap {
             tap: .cgSessionEventTap, place: .headInsertEventTap,
             options: .defaultTap, eventsOfInterest: mask,
             callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else { return false }
+        ) else { diagnostics.log("event tap creation failed"); return false }
         guard let newSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newPort, 0) else {
             CFMachPortInvalidate(newPort)
             return false
@@ -61,6 +63,7 @@ final class EventTap {
         source = newSource
         CFRunLoopAddSource(CFRunLoopGetMain(), newSource, .commonModes)
         CGEvent.tapEnable(tap: newPort, enable: true)
+        diagnostics.log("event tap started: \(isRunning)")
         return isRunning
     }
 
@@ -131,12 +134,18 @@ final class EventTap {
     private func match(_ input: Stroke, app: NSRunningApplication?) -> RemapRule? {
         let key = Stroke(kind: input.kind, code: input.code)
         guard let candidates = index[key] else { return nil }
+        let tracing = diagnostics.active
+        if tracing { diagnostics.log("candidates: \(candidates.count)") }
         var cache: [String: String] = [:]
         return candidates.first { c in
-            c.matches(input, bundle: app?.bundleIdentifier ?? "", path: app?.bundleURL?.path ?? "") { name in
+            let rejection: ((String) -> Void)? = tracing ? { reason in self.diagnostics.log("reject [\(c.rule.title)]: \(reason)") } : nil
+            return c.matches(input, bundle: app?.bundleIdentifier ?? "", path: app?.bundleURL?.path ?? "", rejection: rejection) { name in
                 if let value = cache[name] { return value }
                 let value = self.variable(name, app: app)
                 cache[name] = value
+                if tracing && name == "accessibility.focused_ui_element.role_string" {
+                    self.diagnostics.log("focused role: \(value == "0" || value.isEmpty ? "unavailable" : value.hasPrefix("AXText") ? "text" : "non-text")")
+                }
                 return value
             }
         }?.rule
@@ -182,6 +191,7 @@ final class EventTap {
 
     private func execute(_ actions: [Action], extra: UInt64, original: CGEvent) {
         for action in actions {
+            diagnostics.log("action: \(action.kind)" + (action.stroke.map { " " + $0.label } ?? ""))
             if var stroke = action.stroke, action.kind == "stroke" {
                 stroke.modifiers |= extra
                 makeEvent(stroke, phase: .down, original: original)?.post(tap: .cgSessionEventTap)
@@ -217,7 +227,10 @@ final class EventTap {
 
     private func flushTaps(_ proxy: CGEventTapProxy?) {
         for candidate in taps.values {
-            if let pending = candidate.pending { pending.tapPostEvent(proxy) }
+            if let pending = candidate.pending {
+                diagnostics.log("lazy modifier flushed")
+                pending.tapPostEvent(proxy)
+            }
         }
         taps.removeAll()
     }
@@ -237,6 +250,7 @@ final class EventTap {
                let rule = match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app),
                !rule.alone.isEmpty {
                 let pending = rule.actions.first?.lazy == true ? event.copy() : nil
+                diagnostics.log("modifier candidate [\(rule.title)] lazy=\(pending != nil)")
                 taps[code] = (rule, ProcessInfo.processInfo.systemUptime, pending)
                 if pending != nil { return nil }
             }
@@ -245,6 +259,7 @@ final class EventTap {
             flushTaps(proxy)
             if let candidate {
                 let alone = enabled && ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout
+                diagnostics.log("modifier release [\(candidate.rule.title)] alone=\(alone)")
                 if alone {
                     DispatchQueue.main.async { [weak self] in
                         self?.execute(candidate.rule.alone, extra: 0, original: event)
@@ -259,7 +274,52 @@ final class EventTap {
     }
 
     private func handle(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
+        guard diagnostics.active else { return process(type, event, proxy: proxy) }
+        let inputStroke = input(type, event)?.0
+        let key = inputStroke.map { Stroke(kind: $0.kind, code: $0.code) }
+        let isKeyboard = type == .keyDown || type == .keyUp
+        let shortcutFlags = Modifiers.control | Modifiers.command | Modifiers.option
+        let relevant = key.map { index[$0] != nil || held[$0] != nil } ?? false
+        let ordinary = isKeyboard && !relevant &&
+            (event.flags.rawValue & shortcutFlags == 0) &&
+            !diagnostics.includeUnmodified
+        if ordinary {
+            diagnostics.omitOrdinaryKey()
+            return process(type, event, proxy: proxy)
+        }
+        if type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
+            return process(type, event, proxy: proxy)
+        }
+        let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
+        let before = eventDescription(type, event)
+        let synthetic = event.getIntegerValueField(.eventSourceUserData) == marker
+        diagnostics.log("input \(before) app=\(app) synthetic=\(synthetic)")
+        let began = ProcessInfo.processInfo.systemUptime
+        let result = process(type, event, proxy: proxy)
+        let elapsed = (ProcessInfo.processInfo.systemUptime - began) * 1000
+        if let result {
+            diagnostics.log("output \(eventDescription(result.type, result)) \(String(format: "%.2f", elapsed))ms")
+        } else {
+            diagnostics.log("output suppressed \(String(format: "%.2f", elapsed))ms")
+        }
+        return result
+    }
+
+    private func eventDescription(_ type: CGEventType, _ event: CGEvent) -> String {
+        let flags = String(event.flags.rawValue, radix: 16)
+        if let (stroke, phase) = input(type, event) {
+            return "\(stroke.kind) \(phase) code=\(stroke.code) flags=0x\(flags)" +
+                (stroke.kind == "key" ? " repeat=\(event.getIntegerValueField(.keyboardEventAutorepeat))" : "")
+        }
+        if type == .flagsChanged {
+            return "modifier code=\(event.getIntegerValueField(.keyboardEventKeycode)) flags=0x\(flags)"
+        }
+        return "event type=\(type.rawValue) flags=0x\(flags)"
+    }
+
+    private func process(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            diagnostics.log("event tap disabled type=\(type.rawValue); resetting held inputs and re-enabling")
             resetState()
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             return event
@@ -276,6 +336,7 @@ final class EventTap {
         let key = Stroke(kind: stroke.kind, code: stroke.code)
         if phase == .down { flushTaps(proxy) }
         if let prior = held[key] {
+            diagnostics.log("held mapping phase=\(phase)")
             if phase == .up { held.removeValue(forKey: key) }
             if phase == .down && !prior.repeats { return nil }
             guard let output = prior.output else { return nil }
@@ -295,11 +356,12 @@ final class EventTap {
         }
         guard phase == .down, enabled else { return event }
         let legacyClick = stroke.kind == "mouse" && stroke.code == 0 && stroke.modifiers & Modifiers.control != 0
-        guard legacyClick || index[key] != nil else { return event }
+        guard legacyClick || index[key] != nil else { diagnostics.log("no candidate"); return event }
         let app = NSWorkspace.shared.frontmostApplication
         // Never remap the editor itself; the shortcut recorder receives real input.
-        guard app?.bundleIdentifier != Bundle.main.bundleIdentifier else { return event }
+        guard app?.bundleIdentifier != Bundle.main.bundleIdentifier else { diagnostics.log("editor bypass"); return event }
         if let rule = match(stroke, app: app) {
+            diagnostics.log("matched [\(rule.title)] id=\(rule.id)")
             let extra = stroke.modifiers & ~rule.input.modifiers
             if rule.actions.count == 1, let output = rule.actions.first?.stroke {
                 var output = output
@@ -314,10 +376,12 @@ final class EventTap {
             return nil
         }
 
+        if legacyClick { diagnostics.log("legacy click scope=\(scope.contains(app?.bundleIdentifier))") }
         if stroke.kind == "mouse", stroke.code == 0,
            remapper.shouldRemap(.down, control: stroke.modifiers & Modifiers.control != 0,
                command: stroke.modifiers & Modifiers.command != 0, option: stroke.modifiers & Modifiers.option != 0,
                enabled: enabled, inScope: scope.contains(app?.bundleIdentifier)) {
+            diagnostics.log("legacy Ctrl-click matched")
             var output = stroke
             output.modifiers = (stroke.modifiers & ~Modifiers.control) | Modifiers.command
                 output.sides = (stroke.sides ?? 0) & ~Modifiers.sideBits(for: Modifiers.control)

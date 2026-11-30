@@ -44,3 +44,7 @@ Imported rule sets may overlap. In particular, Windows-style shortcut packs can 
 ## Verification
 
 Run swift test. CI compiles, tests, verifies architectures and signs the app before uploading a ZIP. Manual checks on Sonoma: physical and tap-to-click, Ctrl+Shift+click, regular and secondary clicks, app scopes, keyboard copy/paste and repeats, recording, Finder text vs file focus, command tap, launch at login, and coexistence with Karabiner.
+
+## Temporary diagnostics
+
+Menu bar → Diagnostics → Start diagnostics. Reproduce the problem, then stop and review/export the text report. Recording stops automatically after two minutes and stores at most 1,500 entries in memory. Ordinary unmodified keys unrelated to rules are omitted by default; a separate checkbox permits recording all delivered key codes for missing-key tests. Never type sensitive information while recording. Reports include shortcut codes, bundle IDs, rule names, match/rejection reasons, input/output and timing, event-tap recovery, and permission/login state. No text payloads, clipboard contents, window titles, mouse coordinates or shell bodies are collected. Review before sharing; no automatic upload. Discard clears the report; quitting clears memory. Only events delivered to the session event tap are observable.
