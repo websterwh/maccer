@@ -1,0 +1,31 @@
+name: macOS build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maccer-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: swift test
+      - name: Build universal app
+        run: ./scripts/build-app.sh
+      - name: Verify architectures
+        run: lipo -verify_arch arm64 x86_64 dist/Maccer.app/Contents/MacOS/Maccer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Maccer-macOS-universal
+          path: dist/Maccer.zip
+          if-no-files-found: error
