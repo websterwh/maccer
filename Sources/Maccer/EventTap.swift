@@ -1,15 +1,32 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import MaccerCore
 
-/// Main-run-loop-only adapter. No keyboard monitoring, synthetic events or polling.
+/// All input state is owned by the main run loop. Synthetic events carry a
+/// private marker so the remapper never applies its own rules recursively.
 final class EventTap {
     var enabled = true
     var scope = ApplicationScope(systemWide: false, identifiers: [])
-
+    var rules: [RemapRule] = [] {
+        didSet {
+            index = Dictionary(grouping: rules.filter(\.enabled).map(CompiledRule.init)) {
+                Stroke(kind: $0.rule.input.kind, code: $0.rule.input.code)
+            }
+        }
+    }
+    private var index: [Stroke: [CompiledRule]] = [:]
+    private var variables: [String: String] = [:]
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var remapper = ClickRemapper()
+    private var held: [Stroke: Held] = [:]
+    private var taps: [UInt16: (rule: RemapRule, start: TimeInterval)] = [:]
+    private let marker = Int64(0x4D4143434552)
+    private struct Held {
+        let output: Stroke?
+        let repeats: Bool
+    }
 
     var isRunning: Bool {
         guard let port else { return false }
@@ -20,27 +37,26 @@ final class EventTap {
     func start() -> Bool {
         if isRunning { return true }
         stop()
-
-        let events: [CGEventType] = [.leftMouseDown, .leftMouseUp, .leftMouseDragged]
+        let events: [CGEventType] = [.keyDown, .keyUp, .flagsChanged,
+            .leftMouseDown, .leftMouseUp, .leftMouseDragged,
+            .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged]
         let mask = events.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         let callback: CGEventTapCallBack = { _, type, event, context in
             guard let context else { return Unmanaged.passUnretained(event) }
             let tap = Unmanaged<EventTap>.fromOpaque(context).takeUnretainedValue()
-            tap.handle(type, event)
-            return Unmanaged.passUnretained(event)
+            guard let result = tap.handle(type, event) else { return nil }
+            return result === event ? Unmanaged.passUnretained(event) : Unmanaged.passRetained(result)
         }
-
         guard let newPort = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap,
             options: .defaultTap, eventsOfInterest: mask,
             callback: callback, userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else { return false }
-
         guard let newSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, newPort, 0) else {
             CFMachPortInvalidate(newPort)
             return false
         }
-
         port = newPort
         source = newSource
         CFRunLoopAddSource(CFRunLoopGetMain(), newSource, .commonModes)
@@ -49,59 +65,234 @@ final class EventTap {
     }
 
     func stop() {
+        resetState()
         if let port {
             CGEvent.tapEnable(tap: port, enable: false)
             CFMachPortInvalidate(port)
         }
-        if let source {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        source = nil; port = nil
+    }
+
+    private func resetState() {
+        for item in held.values {
+            if let s = item.output, let original = CGEvent(source: nil) {
+                makeEvent(s, phase: .up, original: original)?.post(tap: .cgSessionEventTap)
+            }
         }
-        source = nil
-        port = nil
+        held.removeAll()
+        taps.removeAll()
         remapper.reset()
     }
 
-    private func handle(_ type: CGEventType, _ event: CGEvent) {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            remapper.reset()
-            if let port { CGEvent.tapEnable(tap: port, enable: true) }
-            return
-        }
-
-        let phase: ClickRemapper.Phase
+    private enum Phase { case down, up, drag }
+    private func input(_ type: CGEventType, _ event: CGEvent) -> (Stroke, Phase)? {
+        let flags = event.flags.rawValue & Modifiers.all
+        let code: UInt16
+        let phase: Phase
         switch type {
-        case .leftMouseDown: phase = .down
-        case .leftMouseDragged: phase = .drag
-        case .leftMouseUp: phase = .up
-        default: return
+        case .keyDown, .keyUp:
+            return (Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)), modifiers: flags),
+                    type == .keyDown ? .down : .up)
+        case .leftMouseDown, .leftMouseUp, .leftMouseDragged: code = 0
+        case .rightMouseDown, .rightMouseUp, .rightMouseDragged: code = 1
+        case .otherMouseDown, .otherMouseUp, .otherMouseDragged: code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.mouseEventButtonNumber))
+        default: return nil
         }
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown: phase = .down
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp: phase = .up
+        default: phase = .drag
+        }
+        return (Stroke(kind: "mouse", code: code, modifiers: flags), phase)
+    }
 
-        let flags = event.flags
-        // Only query the frontmost app when a potentially matching click starts.
-        let inScope: Bool
-        if type == .leftMouseDown && enabled && flags.contains(.maskControl) {
-            inScope = scope.systemWide || scope.contains(
-                NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            )
+    private func variable(_ name: String, app: NSRunningApplication?) -> String {
+        switch name {
+        case "accessibility.focused_ui_element.role_string":
+            guard let app else { return "0" }
+            let ax = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(ax, 0.05)
+            var focused: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(ax, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+                  let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return "0" }
+            let element = unsafeBitCast(focused, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(element, 0.05)
+            var role: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else { return "0" }
+            return role as? String ?? "0"
+        case "system.use_fkeys_as_standard_function_keys":
+            return UserDefaults.standard.bool(forKey: "com.apple.keyboard.fnState") ? "1" : "0"
+        default: return variables[name] ?? "0"
+        }
+    }
+
+    private func match(_ input: Stroke, app: NSRunningApplication?) -> RemapRule? {
+        let key = Stroke(kind: input.kind, code: input.code)
+        guard let candidates = index[key] else { return nil }
+        var cache: [String: String] = [:]
+        return candidates.first { c in
+            c.matches(input, bundle: app?.bundleIdentifier ?? "", path: app?.bundleURL?.path ?? "") { name in
+                if let value = cache[name] { return value }
+                let value = self.variable(name, app: app)
+                cache[name] = value
+                return value
+            }
+        }?.rule
+    }
+
+    private func makeEvent(_ stroke: Stroke, phase: Phase, original: CGEvent) -> CGEvent? {
+        let event: CGEvent?
+        if stroke.kind == "key" {
+            guard phase != .drag else { return nil }
+            event = CGEvent(keyboardEventSource: nil, virtualKey: stroke.code, keyDown: phase == .down)
+            event?.setIntegerValueField(.keyboardEventAutorepeat, value: original.type == .keyDown ? original.getIntegerValueField(.keyboardEventAutorepeat) : 0)
         } else {
-            inScope = false
+            let kind: CGEventType
+            switch (stroke.code, phase) {
+            case (0,.down): kind = .leftMouseDown
+            case (0,.up): kind = .leftMouseUp
+            case (0,.drag): kind = .leftMouseDragged
+            case (1,.down): kind = .rightMouseDown
+            case (1,.up): kind = .rightMouseUp
+            case (1,.drag): kind = .rightMouseDragged
+            case (_, .down): kind = .otherMouseDown
+            case (_, .up): kind = .otherMouseUp
+            case (_, .drag): kind = .otherMouseDragged
+            }
+            guard let button = CGMouseButton(rawValue: UInt32(stroke.code)) else { return nil }
+            event = CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: original.location, mouseButton: button)
+        }
+        event?.flags = CGEventFlags(rawValue: stroke.modifiers)
+        event?.setIntegerValueField(.eventSourceUserData, value: marker)
+        return event
+    }
+
+    private func replacement(_ output: Stroke, input: Stroke, phase: Phase, event: CGEvent) -> CGEvent? {
+        if output.kind == input.kind && output.code == input.code {
+            // Keep the original click count, drag fields and keyboard layout data.
+            let mask = Modifiers.all | 0x207F
+            event.flags = CGEventFlags(rawValue: (event.flags.rawValue & ~mask) | output.modifiers)
+            return event
+        }
+        if phase == .drag && output.kind == "key" { return nil }
+        return makeEvent(output, phase: phase, original: event)
+    }
+
+    private func execute(_ actions: [Action], extra: UInt64, original: CGEvent) {
+        for action in actions {
+            if var stroke = action.stroke, action.kind == "stroke" {
+                stroke.modifiers |= extra
+                makeEvent(stroke, phase: .down, original: original)?.post(tap: .cgSessionEventTap)
+                makeEvent(stroke, phase: .up, original: original)?.post(tap: .cgSessionEventTap)
+            } else if action.kind == "variable" {
+                variables[action.name] = action.value
+            } else if action.kind == "open" {
+                let id = action.value
+                DispatchQueue.main.async {
+                    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+                    }
+                }
+            } else if action.kind == "shell" {
+                let command = action.value
+                DispatchQueue.global(qos: .utility).async {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                    process.arguments = ["-c", command]
+                    try? process.run()
+                }
+            }
+        }
+    }
+
+    private func handleModifier(_ event: CGEvent, app: NSRunningApplication?) {
+        let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = event.flags.rawValue
+        // Device-dependent left and right command bits distinguish simultaneous presses.
+        let isDown: Bool
+        switch code {
+        case 55: isDown = flags & 0x08 != 0
+        case 54: isDown = flags & 0x10 != 0
+        default: taps.removeAll(); return
+        }
+        if isDown {
+            taps.removeAll()
+            if enabled, app?.bundleIdentifier != Bundle.main.bundleIdentifier,
+               let rule = match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command), app: app),
+               !rule.alone.isEmpty {
+                taps[code] = (rule, ProcessInfo.processInfo.systemUptime)
+            }
+        } else {
+            let candidate = taps.removeValue(forKey: code)
+            taps.removeAll()
+            if let candidate, enabled, ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout {
+                // Run after the physical modifier-up reaches the OS.
+                DispatchQueue.main.async { [weak self] in
+                    self?.execute(candidate.rule.alone, extra: 0, original: event)
+                }
+            }
+        }
+    }
+
+    private func handle(_ type: CGEventType, _ event: CGEvent) -> CGEvent? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            resetState()
+            if let port { CGEvent.tapEnable(tap: port, enable: true) }
+            return event
+        }
+        if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
+        if type == .flagsChanged {
+            if !taps.isEmpty || !index.isEmpty {
+                handleModifier(event, app: NSWorkspace.shared.frontmostApplication)
+            }
+            return event
+        }
+        guard let (stroke, phase) = input(type, event) else { return event }
+        let key = Stroke(kind: stroke.kind, code: stroke.code)
+        if phase == .down { taps.removeAll() }
+        if let prior = held[key] {
+            if phase == .up { held.removeValue(forKey: key) }
+            if phase == .down && !prior.repeats { return nil }
+            guard let output = prior.output else { return nil }
+            return replacement(output, input: stroke, phase: phase, event: event)
         }
 
-        if remapper.shouldRemap(
-            phase,
-            control: flags.contains(.maskControl),
-            command: flags.contains(.maskCommand),
-            option: flags.contains(.maskAlternate),
-            enabled: enabled,
-            inScope: inScope
-        ) {
-            // Remove the generic and device-specific Control bits.
-            // Preserve Shift, Caps Lock, and other unrelated flags.
-            let deviceControlBits: UInt64 = 0x0001 | 0x2000
-            event.flags = CGEventFlags(rawValue:
-                (flags.rawValue & ~(CGEventFlags.maskControl.rawValue | deviceControlBits))
-                | CGEventFlags.maskCommand.rawValue
-            )
+        // Complete the existing click gesture even if scope changes mid-click.
+        if stroke.kind == "mouse", stroke.code == 0, phase != .down {
+            let p: ClickRemapper.Phase = phase == .up ? .up : .drag
+            if remapper.shouldRemap(p, control: false, command: false, option: false, enabled: enabled, inScope: false) {
+                var output = stroke
+                output.modifiers = (stroke.modifiers & ~Modifiers.control) | Modifiers.command
+                return replacement(output, input: stroke, phase: phase, event: event)
+            }
+            return event
         }
+        guard phase == .down, enabled else { return event }
+        let app = NSWorkspace.shared.frontmostApplication
+        // Never remap the editor itself; the shortcut recorder receives real input.
+        guard app?.bundleIdentifier != Bundle.main.bundleIdentifier else { return event }
+        if let rule = match(stroke, app: app) {
+            let extra = stroke.modifiers & ~rule.input.modifiers
+            if rule.actions.count == 1, let output = rule.actions.first?.stroke {
+                var output = output
+                output.modifiers |= extra
+                held[key] = Held(output: output, repeats: rule.actions[0].repeats)
+                return replacement(output, input: stroke, phase: phase, event: event)
+            }
+            held[key] = Held(output: nil, repeats: false)
+            execute(rule.actions, extra: extra, original: event)
+            return nil
+        }
+
+        if stroke.kind == "mouse", stroke.code == 0,
+           remapper.shouldRemap(.down, control: stroke.modifiers & Modifiers.control != 0,
+               command: stroke.modifiers & Modifiers.command != 0, option: stroke.modifiers & Modifiers.option != 0,
+               enabled: enabled, inScope: scope.contains(app?.bundleIdentifier)) {
+            var output = stroke
+            output.modifiers = (stroke.modifiers & ~Modifiers.control) | Modifiers.command
+            return replacement(output, input: stroke, phase: phase, event: event)
+        }
+        return event
     }
 }
