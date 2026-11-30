@@ -7,6 +7,7 @@ final class Diagnostics {
     private var buffer = DiagnosticBuffer()
     private var timer: Timer?
     private var header = ""
+    private(set) var sessionID = UUID()
     private(set) var includeUnmodified = false
     private var ordinaryKeysOmitted = 0
     var onChange: (() -> Void)?
@@ -15,6 +16,7 @@ final class Diagnostics {
 
     func start(header: String, includeUnmodified: Bool) {
         timer?.invalidate()
+        sessionID = UUID()
         self.header = header
         self.includeUnmodified = includeUnmodified
         ordinaryKeysOmitted = 0
@@ -32,6 +34,7 @@ final class Diagnostics {
     func clear() {
         timer?.invalidate(); timer = nil
         buffer.clear()
+        sessionID = UUID()
         header = ""
         ordinaryKeysOmitted = 0
         onChange?()

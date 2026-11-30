@@ -25,6 +25,14 @@ final class DiagnosticBufferTests: XCTestCase {
         XCTAssertTrue(buffer.lines.isEmpty)
         XCTAssertEqual(buffer.omitted, 0)
     }
+    func testLineLimitAndSanitization() {
+        var buffer = DiagnosticBuffer()
+        buffer.start(at: 0)
+        buffer.append("first\nsecond", at: 1)
+        buffer.append(String(repeating: "x", count: 1000), at: 2)
+        XCTAssertFalse(buffer.lines[0].contains("\n"))
+        XCTAssertLessThan(buffer.lines[1].count, 620)
+    }
     func testStopAndRestart() {
         var buffer = DiagnosticBuffer()
         buffer.start(at: 1)

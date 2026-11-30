@@ -310,6 +310,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleLogin() {
         let service = SMAppService.mainApp
+        tap.diagnostics.log("login toggle: native=\(service.status.rawValue) fallback=\(fallbackLoginEnabled)")
+        defer { tap.diagnostics.log("login result: native=\(service.status.rawValue) fallback=\(fallbackLoginEnabled)") }
         if fallbackLoginEnabled || service.status == .enabled || service.status == .requiresApproval {
             do {
                 if service.status == .enabled || service.status == .requiresApproval {
@@ -336,6 +338,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Some ad-hoc signed builds are not recognized by SMAppService.
                 // Offer a transparent per-user login agent, never install silently.
                 let alert = NSAlert()
+                let failure = error as NSError
+                tap.diagnostics.log("native login registration error \(failure.domain) code=\(failure.code)")
                 alert.messageText = "Native login item unavailable"
                 alert.informativeText = error.localizedDescription + "\n\nMaccer can instead create a per-user LaunchAgent that opens this copy at your next login. Install Maccer.app in a permanent location (preferably /Applications) first."
                 alert.addButton(withTitle: "Use LaunchAgent")
@@ -364,6 +368,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showLoginError(_ error: Error) {
+        let failure = error as NSError
+        tap.diagnostics.log("login error \(failure.domain) code=\(failure.code)")
         let alert = NSAlert()
         alert.messageText = "Could not change launch at login"
         alert.informativeText = error.localizedDescription

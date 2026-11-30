@@ -189,6 +189,30 @@ final class EventTap {
         return makeEvent(output, phase: phase, original: event)
     }
 
+    private func runActionProcess(kind: String, executable: String, arguments: [String]) {
+        let session = diagnostics.active ? diagnostics.sessionID : nil
+        let report: (String) -> Void = { [weak self] message in
+            guard let session else { return }
+            DispatchQueue.main.async {
+                guard let self, self.diagnostics.sessionID == session else { return }
+                self.diagnostics.log(message)
+            }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+            process.terminationHandler = { process in
+                report("action \(kind): exit=\(process.terminationStatus)")
+            }
+            do { try process.run() }
+            catch {
+                let failure = error as NSError
+                report("action \(kind): launch error \(failure.domain) code=\(failure.code)")
+            }
+        }
+    }
+
     private func execute(_ actions: [Action], extra: UInt64, original: CGEvent) {
         for action in actions {
             diagnostics.log("action: \(action.kind)" + (action.stroke.map { " " + $0.label } ?? ""))
@@ -200,27 +224,31 @@ final class EventTap {
                 variables[action.name] = action.value
             } else if action.kind == "open" {
                 let id = action.value
-                DispatchQueue.main.async {
-                    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-                        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+                let session = diagnostics.active ? diagnostics.sessionID : nil
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+                        if session == self.diagnostics.sessionID { self.diagnostics.log("open action: application not found") }
+                        return
+                    }
+                    NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+                        DispatchQueue.main.async {
+                            guard let self, session == self.diagnostics.sessionID else { return }
+                            if let error = error as NSError? {
+                                self.diagnostics.log("open action: error \(error.domain) code=\(error.code)")
+                            } else {
+                                self.diagnostics.log("open action: success")
+                            }
+                        }
                     }
                 }
             } else if action.kind == "displaySleep" || action.kind == "missionControl" {
                 let kind = action.kind
-                DispatchQueue.global(qos: .utility).async {
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: kind == "displaySleep" ? "/usr/bin/pmset" : "/usr/bin/open")
-                    process.arguments = kind == "displaySleep" ? ["displaysleepnow"] : ["-a", "/System/Applications/Mission Control.app"]
-                    try? process.run()
-                }
+                runActionProcess(kind: kind, executable: kind == "displaySleep" ? "/usr/bin/pmset" : "/usr/bin/open",
+                    arguments: kind == "displaySleep" ? ["displaysleepnow"] : ["-a", "/System/Applications/Mission Control.app"])
             } else if action.kind == "shell" {
                 let command = action.value
-                DispatchQueue.global(qos: .utility).async {
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: "/bin/sh")
-                    process.arguments = ["-c", command]
-                    try? process.run()
-                }
+                runActionProcess(kind: "shell", executable: "/bin/sh", arguments: ["-c", command])
             }
         }
     }
@@ -279,7 +307,9 @@ final class EventTap {
         let key = inputStroke.map { Stroke(kind: $0.kind, code: $0.code) }
         let isKeyboard = type == .keyDown || type == .keyUp
         let shortcutFlags = Modifiers.control | Modifiers.command | Modifiers.option
-        let relevant = key.map { index[$0] != nil || held[$0] != nil } ?? false
+        let relevant = key.map { key in
+            held[key] != nil || (inputStroke.map { stroke in index[key]?.contains { $0.rule.matches(stroke) } ?? false } ?? false)
+        } ?? false
         let ordinary = isKeyboard && !relevant &&
             (event.flags.rawValue & shortcutFlags == 0) &&
             !diagnostics.includeUnmodified
