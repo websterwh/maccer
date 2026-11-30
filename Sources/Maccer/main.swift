@@ -3,13 +3,18 @@ import ApplicationServices
 import ServiceManagement
 import UniformTypeIdentifiers
 import MaccerCore
+import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tap = EventTap()
+    private let ruleStore = RuleStore()
+    private var settingsWindow: NSWindow?
+    private let permission = NSMenuItem(title: "Request Accessibility Permission", action: #selector(requestPermission), keyEquivalent: "")
+    private let retry = NSMenuItem(title: "Retry Event Tap", action: #selector(retryTap), keyEquivalent: "")
     private let defaults = UserDefaults.standard
     private var statusItem: NSStatusItem!
     private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let enabled = NSMenuItem(title: "Enable Control-click remapping", action: #selector(toggleEnabled), keyEquivalent: "")
+    private let enabled = NSMenuItem(title: "Enable remapping", action: #selector(toggleEnabled), keyEquivalent: "")
     private let scopeItem = NSMenuItem(title: "Apply to", action: nil, keyEquivalent: "")
     private let scopeMenu = NSMenu(title: "Apply to")
     private var selectedApps: [String: String] = [:]
@@ -18,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         defaults.register(defaults: ["enabled": true, "systemWide": false])
         tap.enabled = defaults.bool(forKey: "enabled")
+        tap.rules = ruleStore.rules
+        ruleStore.onChange = { [weak self] rules in self?.tap.rules = rules; self?.refreshMenu() }
         selectedApps = defaults.dictionary(forKey: "selectedApps") as? [String: String] ?? [:]
         updateScope()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -38,8 +45,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.target = self
         menu.addItem(login)
         menu.addItem(.separator())
-        add("Request Accessibility Permission", #selector(requestPermission), to: menu)
-        add("Retry Event Tap", #selector(retryTap), to: menu)
+        add("Settings…", #selector(showSettings), to: menu, key: ",")
+        permission.target = self
+        retry.target = self
+        menu.addItem(permission)
+        menu.addItem(retry)
         menu.addItem(.separator())
         add("Quit Maccer", #selector(quit), to: menu, key: "q")
         statusItem.menu = menu
@@ -75,17 +85,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             if !tap.enabled {
                 status.title = "Remapping paused"
-            } else if !tap.scope.systemWide && selectedApps.isEmpty {
+            } else if !tap.scope.systemWide && selectedApps.isEmpty && !ruleStore.rules.contains(where: \.enabled) {
                 status.title = "Choose applications to enable remapping"
             } else {
-                status.title = "Control-click → Command-click"
+                status.title = "Remapping active"
             }
         }
         enabled.state = tap.enabled ? .on : .off
         scopeItem.title = tap.scope.systemWide ? "Apply to: System-wide" : "Apply to: Selected apps (\(selectedApps.count))"
         rebuildScopeMenu()
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        login.isEnabled = SMAppService.mainApp.status != .notFound
+        permission.isHidden = AXIsProcessTrusted()
+        retry.isHidden = !AXIsProcessTrusted() || tap.isRunning
+        login.state = SMAppService.mainApp.status == .enabled ? .on : (SMAppService.mainApp.status == .requiresApproval ? .mixed : .off)
+        login.isEnabled = true
         statusItem.button?.toolTip = "Maccer: " + status.title
     }
 
@@ -205,10 +217,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenu()
     }
 
+    @objc private func showSettings() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.settingsWindow == nil {
+                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 570), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+                window.title = "Maccer Settings"
+                window.contentViewController = NSHostingController(rootView: SettingsView(store: self.ruleStore))
+                window.isReleasedWhenClosed = false
+                window.center()
+                self.settingsWindow = window
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            self.settingsWindow?.makeKeyAndOrderFront(nil)
+        }
+    }
+
     @objc private func toggleLogin() {
         do {
             let service = SMAppService.mainApp
-            if service.status == .enabled || service.status == .requiresApproval {
+            if service.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            } else if service.status == .enabled {
                 try service.unregister()
             } else {
                 try service.register()
@@ -219,7 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             let alert = NSAlert()
             alert.messageText = "Could not change launch at login"
-            alert.informativeText = error.localizedDescription
+            alert.informativeText = error.localizedDescription + "\n\nMove Maccer.app to /Applications, launch that copy, then try again. You can also add Maccer in System Settings → General → Login Items."
             alert.runModal()
         }
         refreshMenu()
