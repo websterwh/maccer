@@ -35,21 +35,18 @@ public struct ClickRemapper {
     }
 }
 
-public enum BrowserScope {
-    private static let identifiers: Set<String> = [
-        "com.apple.Safari", "com.apple.SafariTechnologyPreview",
-        "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition",
-        "org.mozilla.nightly", "com.google.Chrome", "com.google.Chrome.beta",
-        "com.google.Chrome.dev", "com.google.Chrome.canary",
-        "com.brave.Browser", "com.brave.Browser.beta", "com.brave.Browser.nightly",
-        "com.microsoft.edgemac", "com.microsoft.edgemac.Beta",
-        "com.microsoft.edgemac.Dev", "com.microsoft.edgemac.Canary",
-        "com.operasoftware.Opera", "com.vivaldi.Vivaldi",
-        "company.thebrowser.Browser", "app.zen-browser.zen",
-        "org.chromium.Chromium", "com.kagi.kagimacOS"
-    ]
+/// Matches the user's selected bundle identifiers, or every app in global mode.
+public struct ApplicationScope {
+    public let systemWide: Bool
+    public let identifiers: Set<String>
 
-    public static func contains(_ bundleIdentifier: String?) -> Bool {
+    public init(systemWide: Bool, identifiers: Set<String>) {
+        self.systemWide = systemWide
+        self.identifiers = identifiers
+    }
+
+    public func contains(_ bundleIdentifier: String?) -> Bool {
+        if systemWide { return true }
         guard let bundleIdentifier else { return false }
         return identifiers.contains(bundleIdentifier)
     }

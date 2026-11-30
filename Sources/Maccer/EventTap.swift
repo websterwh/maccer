@@ -5,7 +5,7 @@ import MaccerCore
 /// Main-run-loop-only adapter. No keyboard monitoring, synthetic events or polling.
 final class EventTap {
     var enabled = true
-    var browsersOnly = true
+    var scope = ApplicationScope(systemWide: false, identifiers: [])
 
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
@@ -80,7 +80,7 @@ final class EventTap {
         // Only query the frontmost app when a potentially matching click starts.
         let inScope: Bool
         if type == .leftMouseDown && enabled && flags.contains(.maskControl) {
-            inScope = !browsersOnly || BrowserScope.contains(
+            inScope = scope.systemWide || scope.contains(
                 NSWorkspace.shared.frontmostApplication?.bundleIdentifier
             )
         } else {

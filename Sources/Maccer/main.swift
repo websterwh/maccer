@@ -1,6 +1,8 @@
 import AppKit
 import ApplicationServices
 import ServiceManagement
+import UniformTypeIdentifiers
+import MaccerCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tap = EventTap()
@@ -8,13 +10,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let enabled = NSMenuItem(title: "Enable Control-click remapping", action: #selector(toggleEnabled), keyEquivalent: "")
-    private let browser = NSMenuItem(title: "Browsers only", action: #selector(toggleScope), keyEquivalent: "")
+    private let scopeItem = NSMenuItem(title: "Apply to", action: nil, keyEquivalent: "")
+    private let scopeMenu = NSMenu(title: "Apply to")
+    private var selectedApps: [String: String] = [:]
     private let login = NSMenuItem(title: "Launch at login", action: #selector(toggleLogin), keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: ["enabled": true, "browsersOnly": true])
+        defaults.register(defaults: ["enabled": true, "systemWide": false])
         tap.enabled = defaults.bool(forKey: "enabled")
-        tap.browsersOnly = defaults.bool(forKey: "browsersOnly")
+        selectedApps = defaults.dictionary(forKey: "selectedApps") as? [String: String] ?? [:]
+        updateScope()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = NSImage(systemSymbolName: "cursorarrow.click", accessibilityDescription: "Maccer")
         statusItem.button?.image?.isTemplate = true
@@ -25,10 +30,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status.isEnabled = false
         menu.addItem(status)
         menu.addItem(.separator())
-        for item in [enabled, browser, login] {
-            item.target = self
-            menu.addItem(item)
-        }
+        enabled.target = self
+        menu.addItem(enabled)
+        scopeMenu.autoenablesItems = false
+        scopeItem.submenu = scopeMenu
+        menu.addItem(scopeItem)
+        login.target = self
+        menu.addItem(login)
         menu.addItem(.separator())
         add("Request Accessibility Permission", #selector(requestPermission), to: menu)
         add("Retry Event Tap", #selector(retryTap), to: menu)
@@ -65,10 +73,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !tap.isRunning {
             status.title = "Event tap unavailable — retry"
         } else {
-            status.title = tap.enabled ? "Control-click → Command-click" : "Remapping paused"
+            if !tap.enabled {
+                status.title = "Remapping paused"
+            } else if !tap.scope.systemWide && selectedApps.isEmpty {
+                status.title = "Choose applications to enable remapping"
+            } else {
+                status.title = "Control-click → Command-click"
+            }
         }
         enabled.state = tap.enabled ? .on : .off
-        browser.state = tap.browsersOnly ? .on : .off
+        scopeItem.title = tap.scope.systemWide ? "Apply to: System-wide" : "Apply to: Selected apps (\(selectedApps.count))"
+        rebuildScopeMenu()
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         login.isEnabled = SMAppService.mainApp.status != .notFound
         statusItem.button?.toolTip = "Maccer: " + status.title
@@ -80,9 +95,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenu()
     }
 
-    @objc private func toggleScope() {
-        tap.browsersOnly.toggle()
-        defaults.set(tap.browsersOnly, forKey: "browsersOnly")
+    private func updateScope() {
+        tap.scope = ApplicationScope(
+            systemWide: defaults.bool(forKey: "systemWide"),
+            identifiers: Set(selectedApps.keys)
+        )
+    }
+
+    private func rebuildScopeMenu() {
+        scopeMenu.removeAllItems()
+        let all = NSMenuItem(title: "System-wide", action: #selector(selectSystemWide), keyEquivalent: "")
+        all.target = self
+        all.state = tap.scope.systemWide ? .on : .off
+        scopeMenu.addItem(all)
+        let selected = NSMenuItem(title: "Selected applications only", action: #selector(selectSpecificApps), keyEquivalent: "")
+        selected.target = self
+        selected.state = tap.scope.systemWide ? .off : .on
+        scopeMenu.addItem(selected)
+        scopeMenu.addItem(.separator())
+        add("Add applications…", #selector(addApplications), to: scopeMenu)
+
+        if selectedApps.isEmpty {
+            let empty = NSMenuItem(title: "No applications selected", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            scopeMenu.addItem(empty)
+        } else {
+            let remove = NSMenuItem(title: "Remove application", action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: "Remove application")
+            submenu.autoenablesItems = false
+            for (id, name) in selectedApps.sorted(by: { ($0.value.lowercased(), $0.key) < ($1.value.lowercased(), $1.key) }) {
+                let item = NSMenuItem(title: "\(name) — \(id)", action: #selector(removeApplication(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = id
+                submenu.addItem(item)
+            }
+            remove.submenu = submenu
+            scopeMenu.addItem(remove)
+        }
+    }
+
+    @objc private func selectSystemWide() {
+        defaults.set(true, forKey: "systemWide")
+        updateScope()
+        refreshMenu()
+    }
+
+    @objc private func selectSpecificApps() {
+        defaults.set(false, forKey: "systemWide")
+        updateScope()
+        refreshMenu()
+    }
+
+    @objc private func addApplications() {
+        // Defer presentation until the status menu has finished tracking.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let panel = NSOpenPanel()
+            panel.title = "Choose applications for Maccer"
+            panel.prompt = "Add"
+            panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+            panel.allowedContentTypes = [.applicationBundle]
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = true
+            panel.treatsFilePackagesAsDirectories = false
+            NSApp.activate(ignoringOtherApps: true)
+            guard panel.runModal() == .OK else { return }
+
+            var invalid = false
+            for url in panel.urls {
+                guard let bundle = Bundle(url: url),
+                      let id = bundle.bundleIdentifier, !id.isEmpty else {
+                    invalid = true
+                    continue
+                }
+                let name = FileManager.default.displayName(atPath: url.path)
+                self.selectedApps[id] = name
+            }
+            self.saveApplications()
+            if invalid {
+                let alert = NSAlert()
+                alert.messageText = "Some applications could not be added"
+                alert.informativeText = "Maccer needs an application bundle with a valid bundle identifier."
+                alert.runModal()
+            }
+        }
+    }
+
+    @objc private func removeApplication(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        selectedApps.removeValue(forKey: id)
+        saveApplications()
+    }
+
+    private func saveApplications() {
+        defaults.set(selectedApps, forKey: "selectedApps")
+        updateScope()
         refreshMenu()
     }
 

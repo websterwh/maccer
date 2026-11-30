@@ -54,11 +54,24 @@ final class ClickRemapperTests: XCTestCase {
         XCTAssertFalse(event(.up))
     }
 
-    func testBrowserScope() {
-        XCTAssertTrue(BrowserScope.contains("org.mozilla.firefox"))
-        XCTAssertTrue(BrowserScope.contains("com.apple.Safari"))
-        XCTAssertTrue(BrowserScope.contains("com.google.Chrome"))
-        XCTAssertFalse(BrowserScope.contains("com.apple.finder"))
-        XCTAssertFalse(BrowserScope.contains(nil))
+    func testSelectedApplicationScope() {
+        let scope = ApplicationScope(systemWide: false, identifiers: ["org.mozilla.firefox", "com.example.custom"])
+        XCTAssertTrue(scope.contains("org.mozilla.firefox"))
+        XCTAssertTrue(scope.contains("com.example.custom"))
+        XCTAssertFalse(scope.contains("com.apple.Safari"))
+        XCTAssertFalse(scope.contains("com.apple.finder"))
+        XCTAssertFalse(scope.contains(nil))
+    }
+
+    func testEmptySelectionDoesNotRemap() {
+        let scope = ApplicationScope(systemWide: false, identifiers: [])
+        XCTAssertFalse(scope.contains("org.mozilla.firefox"))
+        XCTAssertFalse(scope.contains(nil))
+    }
+
+    func testSystemWideIgnoresSelection() {
+        let scope = ApplicationScope(systemWide: true, identifiers: ["org.mozilla.firefox"])
+        XCTAssertTrue(scope.contains("com.apple.finder"))
+        XCTAssertTrue(scope.contains(nil))
     }
 }
