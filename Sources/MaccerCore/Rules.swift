@@ -4,8 +4,10 @@ public struct Stroke: Codable, Equatable, Hashable {
     public var kind: String
     public var code: UInt16
     public var modifiers: UInt64
-    public init(kind: String = "key", code: UInt16 = 0, modifiers: UInt64 = 0) {
-        self.kind = kind; self.code = code; self.modifiers = modifiers
+    // Optional for backwards compatibility with v0.2 JSON.
+    public var sides: UInt64?
+    public init(kind: String = "key", code: UInt16 = 0, modifiers: UInt64 = 0, sides: UInt64? = nil) {
+        self.kind = kind; self.code = code; self.modifiers = modifiers; self.sides = sides
     }
     public var label: String {
         let mods = [(Modifiers.control,"⌃"),(Modifiers.option,"⌥"),(Modifiers.shift,"⇧"),(Modifiers.command,"⌘"),(Modifiers.fn,"Fn "), (Modifiers.caps,"Caps ")]
@@ -16,6 +18,19 @@ public struct Stroke: Codable, Equatable, Hashable {
 public enum Modifiers {
     public static let caps: UInt64 = 1 << 16, shift: UInt64 = 1 << 17, control: UInt64 = 1 << 18, option: UInt64 = 1 << 19, command: UInt64 = 1 << 20, fn: UInt64 = 1 << 23
     public static let all = caps | shift | control | option | command | fn
+    public static let sideMask: UInt64 = 0x207F
+    public static func sides(_ names: [String]) -> UInt64 {
+        let bits: [String: UInt64] = ["left_control":1,"right_control":0x2000,"left_shift":2,"right_shift":4,"left_command":8,"right_command":16,"left_option":32,"right_option":64]
+        return names.reduce(0) { $0 | (bits[$1] ?? 0) }
+    }
+    public static func sideBits(for flags: UInt64) -> UInt64 {
+        var result: UInt64 = 0
+        if flags & control != 0 { result |= 0x2001 }
+        if flags & shift != 0 { result |= 6 }
+        if flags & command != 0 { result |= 24 }
+        if flags & option != 0 { result |= 96 }
+        return result
+    }
     public static func mask(_ names: [String]) throws -> UInt64 {
         try names.reduce(0) { result, name in
             let base = name.replacingOccurrences(of: "left_", with: "").replacingOccurrences(of: "right_", with: "")
@@ -55,10 +70,11 @@ public struct Action: Codable, Equatable {
     public var value: String = ""
     public var name: String = ""
     public var repeats: Bool = true
-    public init(kind: String = "stroke", stroke: Stroke? = nil, value: String = "", name: String = "", repeats: Bool = true) {
-        self.kind = kind; self.stroke = stroke; self.value = value; self.name = name; self.repeats = repeats
+    public var lazy: Bool?
+    public init(kind: String = "stroke", stroke: Stroke? = nil, value: String = "", name: String = "", repeats: Bool = true, lazy: Bool? = nil) {
+        self.kind = kind; self.stroke = stroke; self.value = value; self.name = name; self.repeats = repeats; self.lazy = lazy
     }
-    public var label: String { stroke?.label ?? (kind == "variable" ? "Set \(name) = \(value)" : kind == "shell" ? "Run shell command" : "Open \(value)") }
+    public var label: String { stroke?.label ?? (kind == "variable" ? "Set \(name) = \(value)" : kind == "shell" ? "Run shell command" : kind == "displaySleep" ? "Sleep display" : kind == "missionControl" ? "Mission Control" : "Open \(value)") }
 }
 public struct RemapRule: Codable, Identifiable, Equatable {
     public var id = UUID()
@@ -76,6 +92,7 @@ public struct RemapRule: Codable, Identifiable, Equatable {
     public func matches(_ stroke: Stroke) -> Bool {
         enabled && input.kind == stroke.kind && input.code == stroke.code &&
         stroke.modifiers & input.modifiers == input.modifiers &&
+        (stroke.sides ?? 0) & (input.sides ?? 0) == (input.sides ?? 0) &&
         stroke.modifiers & ~(input.modifiers | optional) == 0
     }
 }
@@ -134,6 +151,7 @@ public enum RuleImporter {
                 guard let s = a.stroke, ["key","mouse"].contains(s.kind), s.kind != "mouse" || s.code < 32 else { throw RuleError.invalid("Invalid output stroke") }
                 if s.kind == "key" && KeyCodes.isModifier(s.code) && r.alone.isEmpty { throw RuleError.invalid("Modifier output requires a HID backend") }
             case "open", "shell": guard !a.value.isEmpty else { throw RuleError.invalid("Empty action") }
+            case "displaySleep", "missionControl": break
             case "variable": guard !a.name.isEmpty else { throw RuleError.invalid("Empty variable name") }
             default: throw RuleError.invalid("Unknown action " + a.kind)
             }
@@ -144,9 +162,12 @@ public enum RuleImporter {
               Set(m.keys).isSubset(of: ["type","description","from","to","conditions","to_if_alone","parameters"]) else { throw RuleError.invalid("Unsupported manipulator") }
         guard Set(from.keys).isSubset(of: ["key_code","pointing_button","modifiers"]) else { throw RuleError.invalid("Unsupported input") }
         let mods = from["modifiers"] as? Object ?? [:]
-        let required = try Modifiers.mask(mods["mandatory"] as? [String] ?? [])
+        let names = mods["mandatory"] as? [String] ?? []
+        let required = try Modifiers.mask(names)
         let optional = mods["optional"] as? [String] ?? []
         var rule = RemapRule(title: name, input: try stroke(from, flags: required), actions: try to.map(action))
+        let sides = Modifiers.sides(names)
+        rule.input.sides = sides == 0 ? nil : sides
         rule.optional = optional.contains("any") ? Modifiers.all : try Modifiers.mask(optional)
         rule.conditions = try (m["conditions"] as? [Object] ?? []).map(condition)
         rule.alone = try (m["to_if_alone"] as? [Object] ?? []).map(action)
@@ -166,11 +187,15 @@ public enum RuleImporter {
         let repeats = o["repeat"] as? Bool ?? true
         let flags = try Modifiers.mask(o["modifiers"] as? [String] ?? [])
         if o["apple_vendor_keyboard_key_code"] as? String == "spotlight" { return Action(stroke: Stroke(code: 49, modifiers: Modifiers.command), repeats: false) }
-        if o["key_code"] as? String == "mission_control" { return Action(stroke: Stroke(code: 126, modifiers: Modifiers.control), repeats: false) }
+        if o["key_code"] as? String == "mission_control" { return Action(kind: "missionControl", repeats: false) }
+        if o["key_code"] as? String == "power", flags == Modifiers.control | Modifiers.shift { return Action(kind: "displaySleep", repeats: false) }
         if let shell = o["shell_command"] as? String { return Action(kind: "shell", value: shell, repeats: false) }
         if let software = o["software_function"] as? Object, let app = software["open_application"] as? Object, let id = app["bundle_identifier"] as? String { return Action(kind: "open", value: id, repeats: false) }
         if let v = o["set_variable"] as? Object, let n = v["name"] as? String, let value = v["value"] { return Action(kind: "variable", value: scalar(value), name: n, repeats: false) }
-        return Action(stroke: try stroke(o, flags: flags), repeats: repeats)
+        var output = try stroke(o, flags: flags)
+        let sides = Modifiers.sides(o["modifiers"] as? [String] ?? [])
+        output.sides = sides == 0 ? nil : sides
+        return Action(stroke: output, repeats: repeats, lazy: o["lazy"] as? Bool)
     }
     static func scalar(_ v: Any) -> String { (v as? String) ?? (v as? NSNumber)?.stringValue ?? String(describing: v) }
     static func condition(_ c: Object) throws -> Condition {

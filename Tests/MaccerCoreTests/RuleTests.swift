@@ -29,6 +29,14 @@ final class RuleTests: XCTestCase {
         XCTAssertFalse(rule.matches(input, bundle: "com.apple.finder", path: "", variable: { $0 == "cut" ? "0" : "AXOutline" }))
         XCTAssertEqual(rule.rule.actions.last?.kind, "variable")
     }
+    func testSideSpecificAndDisplaySleep() throws {
+        let result = try decode(#"{"manipulators":[{"type":"basic","from":{"key_code":"l","modifiers":{"mandatory":["left_command"]}},"to":[{"key_code":"power","modifiers":["control","shift"]}]}]}"#)
+        XCTAssertTrue(result.warnings.isEmpty)
+        let rule = try XCTUnwrap(result.rules.first)
+        XCTAssertTrue(rule.matches(Stroke(code: 37, modifiers: Modifiers.command, sides: 8)))
+        XCTAssertFalse(rule.matches(Stroke(code: 37, modifiers: Modifiers.command, sides: 16)))
+        XCTAssertEqual(rule.actions.first?.kind, "displaySleep")
+    }
     func testUnsupportedEntriesDoNotBecomeUnconditional() throws {
         let result = try decode(#"{"manipulators":[{"type":"basic","from":{"key_code":"v"},"to":[{"key_code":"c"}],"conditions":[{"type":"device_if"}]},{"type":"basic","from":{"key_code":"x"},"to":[{"key_code":"power"}]}]}"#)
         XCTAssertTrue(result.rules.isEmpty)
@@ -46,6 +54,7 @@ final class RuleTests: XCTestCase {
         XCTAssertEqual(result.rules.count, 2)
         XCTAssertEqual(result.rules[0].alone.first?.stroke, Stroke(code: 49, modifiers: Modifiers.command))
         XCTAssertEqual(result.rules[0].aloneTimeout, 0.25)
+        XCTAssertEqual(result.rules[0].actions.first?.lazy, true)
         XCTAssertEqual(result.rules[1].actions.first?.value, "echo hello")
     }
 }

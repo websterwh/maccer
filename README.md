@@ -32,10 +32,12 @@ Supported:
 - Frontmost app include/exclude regex conditions on bundle ID or path.
 - Variables, Finder focused-element role checks, and the specific non-text expression used by Windows Keyboard for Mac.
 - Application opening, shell commands, and command-key tap-alone actions.
-- Spotlight and Mission Control use Command+Space and Control+Up respectively (requires those macOS shortcuts to be enabled).
+- Spotlight uses Command+Space (requires that shortcut to be enabled); Mission Control opens the system application.
+- Control+Shift+Power output is translated to display sleep via pmset displaysleepnow, without hardware power-key injection.
+- Left/right modifiers use the device-dependent event flag bits; lazy command tap-alone defers the modifier-down until another input occurs.
 - Print Screen is treated as F13 (the usual macOS event translation; hardware varies).
 
-Limitations: Core Graphics is not a HID driver. Physical left/right modifiers in combinations are normalized to their generic equivalents; command tap-alone is tracked by side, but lazy modifier behavior is not emulated. Media keys, hardware power keys, arbitrary Karabiner expressions, device-specific rules, and modifier-only replacements are not supported. F-key handling depends on which events macOS delivers; some reserved shortcuts and Secure Input may bypass the event tap. Application scoping uses the frontmost app, not window hit testing. The Maccer editor itself is excluded from remapping for safe editing. Do not run overlapping keyboard rules in both Maccer and Karabiner during testing.
+Limitations: Core Graphics is not a HID driver. Standalone modifier replacement, raw media/power key injection, arbitrary Karabiner expressions and device-specific rules still require a HID-level backend. The supplied display-sleep shortcut has a native equivalent. Function-key rules handle F1–F12 keyboard events and read the global standard-function-key setting; macOS may consume hardware media events before a session event tap sees them. To make the physical top row send F1–F12, enable standard function keys in macOS Keyboard settings. Reserved shortcuts and Secure Input can bypass the event tap. Application scoping uses the frontmost app, not window hit testing. The Maccer editor itself is excluded from remapping for safe editing. Do not run overlapping keyboard rules in both Maccer and Karabiner during testing.
 
 Imported rule sets may overlap. In particular, Windows-style shortcut packs can conflict with each other, and a direct Cmd+V rule can conflict with other mappings. Review priority rather than enabling every pack blindly. Generated output does not recursively trigger rules.
 

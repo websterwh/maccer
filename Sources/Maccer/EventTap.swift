@@ -21,7 +21,7 @@ final class EventTap {
     private var source: CFRunLoopSource?
     private var remapper = ClickRemapper()
     private var held: [Stroke: Held] = [:]
-    private var taps: [UInt16: (rule: RemapRule, start: TimeInterval)] = [:]
+    private var taps: [UInt16: (rule: RemapRule, start: TimeInterval, pending: CGEvent?)] = [:]
     private let marker = Int64(0x4D4143434552)
     private struct Held {
         let output: Stroke?
@@ -40,12 +40,12 @@ final class EventTap {
         let events: [CGEventType] = [.keyDown, .keyUp, .flagsChanged,
             .leftMouseDown, .leftMouseUp, .leftMouseDragged,
             .rightMouseDown, .rightMouseUp, .rightMouseDragged,
-            .otherMouseDown, .otherMouseUp, .otherMouseDragged]
+            .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel]
         let mask = events.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
-        let callback: CGEventTapCallBack = { _, type, event, context in
+        let callback: CGEventTapCallBack = { proxy, type, event, context in
             guard let context else { return Unmanaged.passUnretained(event) }
             let tap = Unmanaged<EventTap>.fromOpaque(context).takeUnretainedValue()
-            guard let result = tap.handle(type, event) else { return nil }
+            guard let result = tap.handle(type, event, proxy: proxy) else { return nil }
             return result === event ? Unmanaged.passUnretained(event) : Unmanaged.passRetained(result)
         }
         guard let newPort = CGEvent.tapCreate(
@@ -88,11 +88,12 @@ final class EventTap {
     private enum Phase { case down, up, drag }
     private func input(_ type: CGEventType, _ event: CGEvent) -> (Stroke, Phase)? {
         let flags = event.flags.rawValue & Modifiers.all
+        let sides = event.flags.rawValue & Modifiers.sideMask
         let code: UInt16
         let phase: Phase
         switch type {
         case .keyDown, .keyUp:
-            return (Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)), modifiers: flags),
+            return (Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)), modifiers: flags, sides: sides),
                     type == .keyDown ? .down : .up)
         case .leftMouseDown, .leftMouseUp, .leftMouseDragged: code = 0
         case .rightMouseDown, .rightMouseUp, .rightMouseDragged: code = 1
@@ -104,7 +105,7 @@ final class EventTap {
         case .leftMouseUp, .rightMouseUp, .otherMouseUp: phase = .up
         default: phase = .drag
         }
-        return (Stroke(kind: "mouse", code: code, modifiers: flags), phase)
+        return (Stroke(kind: "mouse", code: code, modifiers: flags, sides: sides), phase)
     }
 
     private func variable(_ name: String, app: NSRunningApplication?) -> String {
@@ -122,7 +123,7 @@ final class EventTap {
             guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else { return "0" }
             return role as? String ?? "0"
         case "system.use_fkeys_as_standard_function_keys":
-            return UserDefaults.standard.bool(forKey: "com.apple.keyboard.fnState") ? "1" : "0"
+            return (UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.keyboard.fnState"] as? Bool ?? false) ? "1" : "0"
         default: return variables[name] ?? "0"
         }
     }
@@ -163,7 +164,7 @@ final class EventTap {
             guard let button = CGMouseButton(rawValue: UInt32(stroke.code)) else { return nil }
             event = CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: original.location, mouseButton: button)
         }
-        event?.flags = CGEventFlags(rawValue: stroke.modifiers)
+        event?.flags = CGEventFlags(rawValue: stroke.modifiers | (stroke.sides ?? 0))
         event?.setIntegerValueField(.eventSourceUserData, value: marker)
         return event
     }
@@ -172,7 +173,7 @@ final class EventTap {
         if output.kind == input.kind && output.code == input.code {
             // Keep the original click count, drag fields and keyboard layout data.
             let mask = Modifiers.all | 0x207F
-            event.flags = CGEventFlags(rawValue: (event.flags.rawValue & ~mask) | output.modifiers)
+            event.flags = CGEventFlags(rawValue: (event.flags.rawValue & ~mask) | output.modifiers | (output.sides ?? 0))
             return event
         }
         if phase == .drag && output.kind == "key" { return nil }
@@ -194,6 +195,14 @@ final class EventTap {
                         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
                     }
                 }
+            } else if action.kind == "displaySleep" || action.kind == "missionControl" {
+                let kind = action.kind
+                DispatchQueue.global(qos: .utility).async {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: kind == "displaySleep" ? "/usr/bin/pmset" : "/usr/bin/open")
+                    process.arguments = kind == "displaySleep" ? ["displaysleepnow"] : ["-a", "/System/Applications/Mission Control.app"]
+                    try? process.run()
+                }
             } else if action.kind == "shell" {
                 let command = action.value
                 DispatchQueue.global(qos: .utility).async {
@@ -206,36 +215,50 @@ final class EventTap {
         }
     }
 
-    private func handleModifier(_ event: CGEvent, app: NSRunningApplication?) {
+    private func flushTaps(_ proxy: CGEventTapProxy?) {
+        for candidate in taps.values {
+            if let pending = candidate.pending { pending.tapPostEvent(proxy) }
+        }
+        taps.removeAll()
+    }
+
+    private func handleModifier(_ event: CGEvent, app: NSRunningApplication?, proxy: CGEventTapProxy?) -> CGEvent? {
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags.rawValue
-        // Device-dependent left and right command bits distinguish simultaneous presses.
         let isDown: Bool
         switch code {
         case 55: isDown = flags & 0x08 != 0
         case 54: isDown = flags & 0x10 != 0
-        default: taps.removeAll(); return
+        default: flushTaps(proxy); return event
         }
         if isDown {
-            taps.removeAll()
+            flushTaps(proxy)
             if enabled, app?.bundleIdentifier != Bundle.main.bundleIdentifier,
-               let rule = match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command), app: app),
+               let rule = match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app),
                !rule.alone.isEmpty {
-                taps[code] = (rule, ProcessInfo.processInfo.systemUptime)
+                let pending = rule.actions.first?.lazy == true ? event.copy() : nil
+                taps[code] = (rule, ProcessInfo.processInfo.systemUptime, pending)
+                if pending != nil { return nil }
             }
         } else {
             let candidate = taps.removeValue(forKey: code)
-            taps.removeAll()
-            if let candidate, enabled, ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout {
-                // Run after the physical modifier-up reaches the OS.
-                DispatchQueue.main.async { [weak self] in
-                    self?.execute(candidate.rule.alone, extra: 0, original: event)
+            flushTaps(proxy)
+            if let candidate {
+                let alone = enabled && ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout
+                if alone {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.execute(candidate.rule.alone, extra: 0, original: event)
+                    }
+                    if candidate.pending != nil { return nil }
+                } else if let pending = candidate.pending {
+                    pending.tapPostEvent(proxy)
                 }
             }
         }
+        return event
     }
 
-    private func handle(_ type: CGEventType, _ event: CGEvent) -> CGEvent? {
+    private func handle(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             resetState()
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
@@ -244,13 +267,14 @@ final class EventTap {
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
         if type == .flagsChanged {
             if !taps.isEmpty || (enabled && index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
-                handleModifier(event, app: NSWorkspace.shared.frontmostApplication)
+                return handleModifier(event, app: NSWorkspace.shared.frontmostApplication, proxy: proxy)
             }
             return event
         }
+        if type == .scrollWheel { flushTaps(proxy); return event }
         guard let (stroke, phase) = input(type, event) else { return event }
         let key = Stroke(kind: stroke.kind, code: stroke.code)
-        if phase == .down { taps.removeAll() }
+        if phase == .down { flushTaps(proxy) }
         if let prior = held[key] {
             if phase == .up { held.removeValue(forKey: key) }
             if phase == .down && !prior.repeats { return nil }
@@ -264,6 +288,7 @@ final class EventTap {
             if remapper.shouldRemap(p, control: false, command: false, option: false, enabled: enabled, inScope: false) {
                 var output = stroke
                 output.modifiers = (stroke.modifiers & ~Modifiers.control) | Modifiers.command
+                output.sides = (stroke.sides ?? 0) & ~Modifiers.sideBits(for: Modifiers.control)
                 return replacement(output, input: stroke, phase: phase, event: event)
             }
             return event
@@ -279,6 +304,8 @@ final class EventTap {
             if rule.actions.count == 1, let output = rule.actions.first?.stroke {
                 var output = output
                 output.modifiers |= extra
+                let sides = (output.sides ?? 0) | ((stroke.sides ?? 0) & Modifiers.sideBits(for: extra))
+                output.sides = sides == 0 ? nil : sides
                 held[key] = Held(output: output, repeats: rule.actions[0].repeats)
                 return replacement(output, input: stroke, phase: phase, event: event)
             }
@@ -293,6 +320,7 @@ final class EventTap {
                enabled: enabled, inScope: scope.contains(app?.bundleIdentifier)) {
             var output = stroke
             output.modifiers = (stroke.modifiers & ~Modifiers.control) | Modifiers.command
+                output.sides = (stroke.sides ?? 0) & ~Modifiers.sideBits(for: Modifiers.control)
             return replacement(output, input: stroke, phase: phase, event: event)
         }
         return event

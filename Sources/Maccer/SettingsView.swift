@@ -155,6 +155,8 @@ struct ActionEditor: View {
                 Text("Open application").tag("open")
                 Text("Shell command").tag("shell")
                 Text("Set variable").tag("variable")
+                Text("Sleep display").tag("displaySleep")
+                Text("Mission Control").tag("missionControl")
             }
             switch action.kind {
             case "stroke":
@@ -167,6 +169,8 @@ struct ActionEditor: View {
                 }
             case "shell":
                 TextField("Shell command", text: $action.value)
+            case "displaySleep": Text("Turn off the displays without putting the Mac to sleep.")
+            case "missionControl": Text("Open Mission Control.")
             case "variable":
                 TextField("Variable name", text: $action.name)
                 TextField("Value", text: $action.value)
@@ -240,11 +244,30 @@ struct StrokeEditor: View {
             }.onChange(of: stroke.kind) { kind in if kind == "mouse" && stroke.code > 31 { stroke.code = 0 } }
             HStack {
                 ForEach([Modifiers.control, Modifiers.option, Modifiers.shift, Modifiers.command, Modifiers.fn, Modifiers.caps], id: \.self) { flag in
-                    Toggle([Modifiers.control:"Ctrl", Modifiers.option:"Option", Modifiers.shift:"Shift", Modifiers.command:"Cmd", Modifiers.fn:"Fn", Modifiers.caps:"Caps"][flag] ?? "", isOn: Binding(get: { stroke.modifiers & flag != 0 }, set: { if $0 { stroke.modifiers |= flag } else { stroke.modifiers &= ~flag } })).toggleStyle(.checkbox)
+                    Toggle([Modifiers.control:"Ctrl", Modifiers.option:"Option", Modifiers.shift:"Shift", Modifiers.command:"Cmd", Modifiers.fn:"Fn", Modifiers.caps:"Caps"][flag] ?? "", isOn: Binding(get: { stroke.modifiers & flag != 0 }, set: { if $0 { stroke.modifiers |= flag } else { stroke.modifiers &= ~flag; stroke.sides = (stroke.sides ?? 0) & ~Modifiers.sideBits(for: flag) } })).toggleStyle(.checkbox)
                 }
             }
             if recording {
                 CaptureBox { captured in stroke = captured; recording = false }.frame(height: 40)
+            }
+            if stroke.modifiers & (Modifiers.control | Modifiers.shift | Modifiers.option | Modifiers.command) != 0 {
+                DisclosureGroup("Modifier sides") {
+                    ForEach(["control","shift","option","command"], id: \.self) { name in
+                        let flag = (try? Modifiers.mask([name])) ?? 0
+                        if stroke.modifiers & flag != 0 {
+                            let left = Modifiers.sides(["left_" + name]), right = Modifiers.sides(["right_" + name])
+                            Picker(name.capitalized, selection: Binding(get: { (stroke.sides ?? 0) & (left | right) }, set: { value in
+                                let next = ((stroke.sides ?? 0) & ~(left | right)) | value
+                                stroke.sides = next == 0 ? nil : next
+                            })) {
+                                Text("Either").tag(UInt64(0))
+                                Text("Left").tag(left)
+                                Text("Right").tag(right)
+                                Text("Both").tag(left | right)
+                            }
+                        }
+                    }
+                }
             }
             Text(stroke.label).font(.system(.body, design: .monospaced)).foregroundStyle(.secondary)
         }
