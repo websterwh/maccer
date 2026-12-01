@@ -515,6 +515,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func quit() { tap.enabled = false; tap.stop(); NSApplication.shared.terminate(nil) }
 }
 
+// CI exercises the isolated harness without opening windows or installing a tap.
+if CommandLine.arguments.contains("--self-test-ci") {
+    let (ok, report) = EventTap().selfTestControls()
+    print(report)
+    exit(ok ? 0 : 1)
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.setActivationPolicy(.accessory)

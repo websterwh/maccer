@@ -44,6 +44,7 @@ final class EventTap {
         var events: [CGEvent] = []
         var effects: [String] = []
         var matched: UUID?
+        var trace: [String] = []
         init(_ context: SelfTestContext) { self.context = context }
     }
     private var testCapture: TestCapture?
@@ -208,7 +209,10 @@ final class EventTap {
         if tracing { diagnostics.log("candidates: \(candidates.count)") }
         var cache: [String: String] = [:]
         return candidates.first { c in
-            let rejection: ((String) -> Void)? = tracing ? { reason in self.diagnostics.log("reject [\(c.rule.title)]: \(reason)") } : nil
+            let rejection: ((String) -> Void)? = tracing || testCapture != nil ? { reason in
+                self.diagnostics.log("reject [\(c.rule.title)]: \(reason)")
+                self.testCapture?.trace.append("reject [\(c.rule.title)]: \(reason)")
+            } : nil
             return c.matches(input, bundle: self.testCapture?.context.bundle ?? app?.bundleIdentifier ?? "", path: self.testCapture?.context.path ?? app?.bundleURL?.path ?? "", rejection: rejection) { name in
                 if let value = cache[name] { return value }
                 let value = self.variable(name, app: app)
@@ -419,7 +423,7 @@ final class EventTap {
         }
         if isDown {
             flushTaps(proxy)
-            if enabled, (testCapture?.context.bundle ?? app?.bundleIdentifier) != Bundle.main.bundleIdentifier,
+            if enabled, testCapture != nil || app?.bundleIdentifier != Bundle.main.bundleIdentifier,
                let rule = match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app),
                !rule.alone.isEmpty {
                 testCapture?.matched = rule.id
@@ -511,7 +515,12 @@ final class EventTap {
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             return event
         }
-        if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
+        // Synthetic test input is called directly, never delivered by Quartz.
+        // CGEventSource user-data can be shared by events created from the
+        // same source, so don't let the production recursion guard bypass
+        // an isolated test. Production events retain the original guard.
+        if testCapture == nil && event.getIntegerValueField(.eventSourceUserData) == marker { return event }
+        testCapture?.trace.append("process type=\(type.rawValue) marker=\(event.getIntegerValueField(.eventSourceUserData)) enabled=\(enabled)")
         if type == .flagsChanged {
             if enabled && (!taps.isEmpty || index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
                 return handleModifier(event, app: testCapture == nil ? NSWorkspace.shared.frontmostApplication : nil, proxy: proxy)
@@ -546,10 +555,15 @@ final class EventTap {
             return event
         }
         let legacyClick = stroke.kind == "mouse" && stroke.code == 0 && stroke.modifiers & Modifiers.control != 0
-        guard legacyClick || index[key] != nil else { diagnostics.log("no candidate"); return event }
+        guard legacyClick || index[key] != nil else {
+            testCapture?.trace.append("no candidate for code=\(stroke.code) kind=\(stroke.kind)")
+            diagnostics.log("no candidate"); return event
+        }
         let app = testCapture == nil ? NSWorkspace.shared.frontmostApplication : nil
         // Never remap the editor itself; the shortcut recorder receives real input.
-        guard (testCapture?.context.bundle ?? app?.bundleIdentifier) != Bundle.main.bundleIdentifier else { diagnostics.log("editor bypass: test shortcuts in another application"); return event }
+        if testCapture == nil && app?.bundleIdentifier == Bundle.main.bundleIdentifier {
+            diagnostics.log("editor bypass: test shortcuts in another application"); return event
+        }
         if let rule = match(stroke, app: app) {
             testCapture?.matched = rule.id
             diagnostics.log("matched [\(rule.title)] id=\(rule.id)")
@@ -616,6 +630,7 @@ extension EventTap {
         var effects: [String]
         var clean: Bool
         var modifierBalance: Bool
+        var trace: [String] = []
     }
 
     private func testStrokeDescription(_ stroke: Stroke, down: Bool) -> String {
@@ -645,11 +660,13 @@ extension EventTap {
             down.flags = CGEventFlags(rawValue: flags | Modifiers.command | side)
         }
         var balanced = true
-        for event in [down, up] {
+        // Capture the intended input type before creating output events.
+        let types: [CGEventType] = [down.type, up.type]
+        for (event, type) in zip([down, up], types) {
             let start = capture.events.count
             let expectedFlags = event.flags.rawValue
             event.setIntegerValueField(.eventSourceUserData, value: 0)
-            if let result = sandbox.process(event.type, event, proxy: nil), let copy = result.copy() {
+            if let result = sandbox.process(type, event, proxy: nil), let copy = result.copy() {
                 capture.events.append(copy)
             }
             // For non-modifier input the synthetic transitions must return to
@@ -667,7 +684,35 @@ extension EventTap {
             return sandbox.testStrokeDescription(stroke, down: phase == .down)
         }
         return TestResult(matched: capture.matched, strokes: strokes, effects: capture.effects,
-                          clean: sandbox.held.isEmpty && sandbox.taps.isEmpty, modifierBalance: balanced)
+                          clean: sandbox.held.isEmpty && sandbox.taps.isEmpty, modifierBalance: balanced, trace: capture.trace)
+    }
+
+    /// A positive and negative control must pass before trusting user rule results.
+    /// This uses real CGEvent construction and the exact same sandbox as the UI.
+    func selfTestControls() -> (Bool, String) {
+        let context = SelfTestContext(bundle: "com.example.selftest", path: "/Applications/Example.app", values: [:])
+        let input = Stroke(code: 8, modifiers: Modifiers.control)
+        let output = Stroke(code: 8, modifiers: Modifiers.command)
+        let rule = RemapRule(title: "Positive control", input: input, actions: [Action(stroke: output)])
+        let result = simulate(input, context: context, rules: [rule])
+        let positive = result.matched == rule.id && result.strokes == [testStrokeDescription(output, down: true), testStrokeDescription(output, down: false)] && result.clean && result.modifierBalance
+        let paused = simulate(input, context: context, rules: [rule], enabled: false)
+        let negative = paused.matched == nil && paused.strokes == [testStrokeDescription(input, down: true), testStrokeDescription(input, down: false)] && paused.clean
+        let mouse = Stroke(kind: "mouse", modifiers: Modifiers.control)
+        let cmdMouse = Stroke(kind: "mouse", modifiers: Modifiers.command)
+        let click = simulate(mouse, context: context, rules: [], scope: ApplicationScope(systemWide: true, identifiers: []))
+        let clickOK = click.strokes == [testStrokeDescription(cmdMouse, down: true), testStrokeDescription(cmdMouse, down: false)] && click.clean
+        let shell = RemapRule(title: "Dry-run control", input: input, actions: [Action(kind: "shell", value: "/usr/bin/false")])
+        let dry = simulate(input, context: context, rules: [shell])
+        let dryOK = dry.matched == shell.id && dry.effects == ["shell"] && dry.strokes.isEmpty && dry.clean
+        let report = [
+            "\(positive ? "PASS" : "FAIL") positive control Ctrl+C -> Cmd+C: \(result.strokes.joined(separator: ", "))",
+            "\(negative ? "PASS" : "FAIL") paused negative control: \(paused.strokes.joined(separator: ", "))",
+            "\(clickOK ? "PASS" : "FAIL") positive control legacy Ctrl-click: \(click.strokes.joined(separator: ", "))",
+            "\(dryOK ? "PASS" : "FAIL") dry-run action capture: \(dry.effects.joined(separator: ", "))",
+            "Trace: " + (result.trace + click.trace + dry.trace).joined(separator: " | ")
+        ].joined(separator: "\n")
+        return (positive && negative && clickOK && dryOK, report)
     }
 
     func selfTestReport(liveProbe: String) -> String {
@@ -697,6 +742,14 @@ extension EventTap {
         lines.append("Kitty application installed: \(NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.kovidgoyal.kitty") != nil)")
         lines.append("Kitty CLI at standard app path: \(FileManager.default.isExecutableFile(atPath: "/Applications/kitty.app/Contents/MacOS/kitten"))")
         lines.append("")
+        let (controlsOK, controlReport) = selfTestControls()
+        lines.append("--- Harness validation ---")
+        lines.append(controlReport)
+        if !controlsOK {
+            lines.append("SELF-TEST INVALID: positive/negative control failed. No user rules were graded.")
+            return lines.joined(separator: "\n") + "\n"
+        }
+        lines.append("")
         var passes = 0, failures = 0, skips = 0, shadowed = 0
         func record(_ ok: Bool, _ name: String, _ details: String = "") {
             if ok { passes += 1 } else { failures += 1 }
@@ -717,6 +770,7 @@ extension EventTap {
             let result = simulate(rule.input, context: context, rules: [rule])
             let ok = result.matched == rule.id && result.strokes == expected && result.effects == effects && result.clean && result.modifierBalance
             record(ok, label, "app=\(context.bundle) input=\(rule.input.label) expected=\(expected.joined(separator: ", ")) actual=\(result.strokes.joined(separator: ", ")) effects=\(result.effects.joined(separator: ",")) dry-run=\(!effects.isEmpty) cleanup=\(result.clean) modifiersRestored=\(result.modifierBalance)")
+            if !ok { lines.append("  Trace: " + result.trace.joined(separator: " | ")) }
             // Test real priority as well, without altering the live config.
             let ordered = simulate(rule.input, context: context, rules: rules, preparedIndex: self.index)
             if ordered.matched != rule.id {

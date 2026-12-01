@@ -60,6 +60,8 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent dist/Maccer.app dist/Maccer.zip
       - name: Verify architectures
         run: lipo dist/Maccer.app/Contents/MacOS/Maccer -verify_arch arm64 x86_64
+      - name: Validate isolated event self-test
+        run: dist/Maccer.app/Contents/MacOS/Maccer --self-test-ci
       - uses: actions/upload-artifact@v4
         with:
           name: Maccer-macOS-universal
