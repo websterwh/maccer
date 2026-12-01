@@ -10,6 +10,7 @@ import Darwin
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tap = EventTap()
     private let updater = ReleaseUpdater()
+    private var selfTestRunning = false
     private var instanceLock: Int32 = -1
     private let diagnosticToggle = NSMenuItem(title: "Start diagnostics…", action: #selector(toggleDiagnostics), keyEquivalent: "")
     private let diagnosticExport = NSMenuItem(title: "Review / export report…", action: #selector(exportDiagnostics), keyEquivalent: "")
@@ -92,6 +93,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             diagnosticMenu.addItem(item)
         }
+        diagnosticMenu.addItem(.separator())
+        add("Run automatic self-test…", #selector(runSelfTest), to: diagnosticMenu)
         diagnosticItem.submenu = diagnosticMenu
         menu.addItem(diagnosticItem)
         let updatesItem = NSMenuItem(title: "Updates", action: nil, keyEquivalent: "")
@@ -121,6 +124,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         tap.stop()
         if instanceLock >= 0 { close(instanceLock); instanceLock = -1 }
+    }
+
+    @objc private func runSelfTest() {
+        guard !selfTestRunning else { return }
+        selfTestRunning = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.tap.runLiveProbe { [weak self] probe in
+                guard let self else { return }
+                let report = self.tap.selfTestReport(liveProbe: probe)
+                self.selfTestRunning = false
+                Diagnostics.previewAndSave(report: report, title: "Automatic self-test results", filename: "Maccer-self-test.txt")
+            }
+        }
     }
 
     @objc private func checkUpdates() { updater.check(manual: true) }

@@ -64,9 +64,12 @@ final class Diagnostics {
     func previewAndSave() {
         guard hasSession else { return }
         stop()
-        let report = self.report
+        Self.previewAndSave(report: report, title: "Review diagnostic report", filename: "Maccer-diagnostics.txt")
+    }
+
+    static func previewAndSave(report: String, title: String, filename: String) {
         let alert = NSAlert()
-        alert.messageText = "Review diagnostic report"
+        alert.messageText = title
         alert.informativeText = "Review before sharing. Nothing is sent automatically."
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 680, height: 380))
         scroll.hasVerticalScroller = true
@@ -84,7 +87,7 @@ final class Diagnostics {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
-        panel.nameFieldStringValue = "Maccer-diagnostics.txt"
+        panel.nameFieldStringValue = filename
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try report.write(to: url, atomically: true, encoding: .utf8) }
         catch { NSAlert(error: error).runModal() }
