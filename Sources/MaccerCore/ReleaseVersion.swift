@@ -13,3 +13,18 @@ public struct ReleaseVersion: Comparable, Equatable {
         lhs.components.lexicographicallyPrecedes(rhs.components)
     }
 }
+
+
+extension ReleaseVersion {
+    /// Only accept an exact stable tag URL on the expected public repository.
+    public static func githubReleaseTag(_ url: URL, repository: String) -> String? {
+        guard url.scheme == "https", url.host == "github.com",
+              url.user == nil, url.password == nil, url.port == nil,
+              url.query == nil, url.fragment == nil else { return nil }
+        let prefix = "/\(repository)/releases/tag/"
+        guard url.path.hasPrefix(prefix) else { return nil }
+        let tag = String(url.path.dropFirst(prefix.count))
+        guard tag.hasPrefix("v"), ReleaseVersion(tag) != nil else { return nil }
+        return tag
+    }
+}

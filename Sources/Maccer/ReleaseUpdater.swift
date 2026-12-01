@@ -9,6 +9,13 @@ final class ReleaseUpdater {
     private var timer: Timer?
     private var busy = false
     private var offeredTag: String?
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        return URLSession(configuration: config)
+    }()
     private struct Release: Decodable {
         let tag_name: String
         let draft: Bool
@@ -38,13 +45,7 @@ final class ReleaseUpdater {
             guard let self else { return }
             defer { self.busy = false }
             do {
-                let url = URL(string: "https://api.github.com/repos/\(self.repo)/releases/latest")!
-                var request = URLRequest(url: url, timeoutInterval: 30)
-                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-                request.setValue("Maccer/\(current)", forHTTPHeaderField: "User-Agent")
-                let (data, response) = try await URLSession.shared.data(for: request)
-                try Self.checkResponse(response)
-                let release = try JSONDecoder().decode(Release.self, from: data)
+                let release = try await self.latestRelease(current: current)
                 let names = Set(release.assets.map(\.name))
                 guard !release.draft, !release.prerelease,
                       let latest = ReleaseVersion(release.tag_name), let installed = ReleaseVersion(current),
@@ -98,9 +99,63 @@ final class ReleaseUpdater {
         }
     }
 
-    private static func checkResponse(_ response: URLResponse) throws {
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              http.url?.scheme == "https" else { throw RuleError.invalid("GitHub returned an unsuccessful response.") }
+    private func request(_ url: URL, current: String? = nil) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("Maccer/\(current ?? "updater")", forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
+    private func latestRelease(current: String) async throws -> Release {
+        do {
+            let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
+            var req = request(url, current: current)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await session.data(for: req)
+            try Self.checkResponse(response, stage: "Release API")
+            return try JSONDecoder().decode(Release.self, from: data)
+        } catch {
+            let apiError = error.localizedDescription
+            // GitHub's public latest-release page redirects to the stable tag.
+            // It does not need a token or the REST API's anonymous rate budget.
+            do {
+                let url = URL(string: "https://github.com/\(repo)/releases/latest")!
+                var req = request(url, current: current)
+                req.httpMethod = "HEAD"
+                let (_, response) = try await session.data(for: req)
+                try Self.checkResponse(response, stage: "Release page fallback")
+                guard let finalURL = response.url,
+                      let tag = ReleaseVersion.githubReleaseTag(finalURL, repository: repo) else {
+                    throw RuleError.invalid("GitHub did not redirect to a valid stable release tag.")
+                }
+                let assets = ["Maccer.zip", "Maccer.zip.sha256"].map { name in
+                    Release.Asset(name: name, browser_download_url: URL(string: "https://github.com/\(repo)/releases/download/\(tag)/\(name)")!)
+                }
+                return Release(tag_name: tag, draft: false, prerelease: false, assets: assets)
+            } catch {
+                throw RuleError.invalid("\(apiError)\n\nFallback: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func checkResponse(_ response: URLResponse, stage: String) throws {
+        guard let http = response as? HTTPURLResponse, http.url?.scheme == "https" else {
+            throw RuleError.invalid("\(stage): expected an HTTPS response.")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            var detail = "\(stage): HTTP \(http.statusCode) (\(HTTPURLResponse.localizedString(forStatusCode: http.statusCode)))"
+            if http.statusCode == 403 || http.statusCode == 429 {
+                if http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" {
+                    detail += ". GitHub's anonymous API rate limit was exhausted."
+                } else {
+                    detail += ". GitHub or a network intermediary may be limiting requests."
+                }
+                if let retry = http.value(forHTTPHeaderField: "Retry-After"), let seconds = Int(retry), seconds >= 0 {
+                    detail += " Retry-After: \(seconds) seconds."
+                }
+            }
+            throw RuleError.invalid(detail)
+        }
     }
 
     private func assetURL(_ release: Release, name: String) throws -> URL {
@@ -121,16 +176,16 @@ final class ReleaseUpdater {
         try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
             let checksumURL = try assetURL(release, name: "Maccer.zip.sha256")
-            let (checksumData, checksumResponse) = try await URLSession.shared.data(from: checksumURL)
-            try Self.checkResponse(checksumResponse)
+            let (checksumData, checksumResponse) = try await session.data(for: request(checksumURL))
+            try Self.checkResponse(checksumResponse, stage: "Checksum download")
             guard checksumData.count <= 1024, let checksum = String(data: checksumData, encoding: .utf8) else {
                 throw RuleError.invalid("Invalid checksum file.")
             }
             let expected = checksum.split(whereSeparator: \.isWhitespace).first.map(String.init)?.lowercased() ?? ""
             guard expected.count == 64, expected.allSatisfy({ $0.isHexDigit }) else { throw RuleError.invalid("Invalid release checksum.") }
             let asset = try assetURL(release, name: "Maccer.zip")
-            let (download, response) = try await URLSession.shared.download(from: asset)
-            try Self.checkResponse(response)
+            let (download, response) = try await session.download(for: request(asset))
+            try Self.checkResponse(response, stage: "App download")
             let zip = stage.appendingPathComponent("Maccer.zip")
             try fm.moveItem(at: download, to: zip)
             // Hash, unzip, and verify off the input event tap's main run loop.
