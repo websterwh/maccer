@@ -55,6 +55,7 @@ final class EventTap {
     private var kittyTraceTimer: Timer?
     private var kittyTraceDeadline: TimeInterval = 0
     private var kittyTraceStatus: String?
+    private var kittyTraceID: UUID?
     private let marker = Int64(0x4D4143434552)
     private let syntheticSource = CGEventSource(stateID: .privateState)
     private struct Held {
@@ -318,11 +319,15 @@ final class EventTap {
 
     private func runActionProcess(kind: String, executable: String, arguments: [String]) {
         let session = diagnostics.active ? diagnostics.sessionID : nil
+        let traceID = kittyTraceID
         let report: (String) -> Void = { [weak self] message in
-            guard let session else { return }
+            guard session != nil || traceID != nil else { return }
             DispatchQueue.main.async {
-                guard let self, self.diagnostics.sessionID == session else { return }
-                self.diagnostics.log(message)
+                guard let self else { return }
+                if let session, self.diagnostics.sessionID == session { self.diagnostics.log(message) }
+                if let traceID, self.kittyTraceID == traceID, (self.kittyTrace?.count ?? 0) < 200 {
+                    self.kittyTrace?.append(message)
+                }
             }
         }
         DispatchQueue.global(qos: .utility).async {
@@ -467,8 +472,9 @@ final class EventTap {
         kittyTrace = ["MACCER KITTY INPUT TRACE / 1",
                       "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "?")",
                       "Accessibility: \(AXIsProcessTrusted()) Input Monitoring: \(CGPreflightListenEventAccess()) Event tap: \(isRunning)",
-                      "Only designated test keys in Kitty are recorded. No characters, clipboard, command bodies or terminal output."]
+                      "Only designated test keys in Kitty, Option+T in other apps, and action exit codes are recorded. No characters, clipboard, command bodies or terminal output."]
         kittyTraceStatus = nil
+        kittyTraceID = UUID()
         kittyTraceDeadline = ProcessInfo.processInfo.systemUptime + 25
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
             guard let self, self.kittyTrace != nil else { timer.invalidate(); return }
@@ -482,6 +488,7 @@ final class EventTap {
                 timer.invalidate()
                 let lines = self.kittyTrace ?? []
                 self.kittyTrace = nil
+                self.kittyTraceID = nil
                 self.kittyTraceTimer = nil
                 completion(lines.joined(separator: "\n") + "\n")
             }
@@ -491,11 +498,11 @@ final class EventTap {
     }
 
     private func handle(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
-        if kittyTrace != nil,
-           NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "net.kovidgoyal.kitty",
-           type == .keyDown || type == .keyUp || type == .flagsChanged {
+        if kittyTrace != nil, type == .keyDown || type == .keyUp || type == .flagsChanged {
             let code = event.getIntegerValueField(.keyboardEventKeycode)
-            if [Int64(2), 8, 6, 9, 17, 51, 117, 54, 55, 56, 58, 59, 60, 61, 62, 63].contains(code) {
+            let inKitty = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "net.kovidgoyal.kitty"
+            let optionT = code == 17 && event.flags.contains(.maskAlternate)
+            if optionT || (inKitty && [Int64(2), 8, 6, 9, 17, 51, 117, 54, 55, 56, 58, 59, 60, 61, 62, 63].contains(code)) {
                 let before = eventDescription(type, event)
                 let source = event.getIntegerValueField(.eventSourceUnixProcessID)
                 let markerValue = event.getIntegerValueField(.eventSourceUserData)
