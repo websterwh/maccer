@@ -104,3 +104,7 @@ Developer ID signing is preferred for public distribution. For a personal Mac, v
 Future updater installations of verified ad-hoc GitHub releases use the installed certificate's exact fingerprint, and verify that the old and replacement designated requirements match mutually before replacing the app. If signing fails or the certificate is unavailable, the existing app stays installed. Keychain may ask for access to the signing key. Do not delete the certificate, and do not replace it with a new certificate with the same name: the identity is the key/certificate, not its label. If an official Developer ID release becomes available, migrate manually rather than stripping the publisher signature. A manually downloaded ad-hoc ZIP must be re-signed before replacing a locally signed install.
 
 This feature is opt-in by signing the installed copy. It never edits TCC, creates signing keys, changes trust settings, or exports credentials.
+
+### Kitty troubleshooting
+
+The temporary Diagnostics → Trace Kitty shortcuts command samples secure keyboard input and records only designated shortcut key codes while Kitty is frontmost, including modifier sides, input keyboard type, candidate rule and result. If secure keyboard input is enabled, the system can suppress global event taps. The test does not disable it. Kitty's default Ctrl+Shift+C/V are native copy/paste, and the installed Windows-style rules may also map these to Cmd+C/V. The automatic simulation checks both valid outputs, but real terminal input still requires a live trace.
