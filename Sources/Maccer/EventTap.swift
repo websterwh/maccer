@@ -514,7 +514,7 @@ final class EventTap {
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
         if type == .flagsChanged {
             if enabled && (!taps.isEmpty || index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
-                return handleModifier(event, app: NSWorkspace.shared.frontmostApplication, proxy: proxy)
+                return handleModifier(event, app: testCapture == nil ? NSWorkspace.shared.frontmostApplication : nil, proxy: proxy)
             }
             return event
         }
@@ -547,7 +547,7 @@ final class EventTap {
         }
         let legacyClick = stroke.kind == "mouse" && stroke.code == 0 && stroke.modifiers & Modifiers.control != 0
         guard legacyClick || index[key] != nil else { diagnostics.log("no candidate"); return event }
-        let app = NSWorkspace.shared.frontmostApplication
+        let app = testCapture == nil ? NSWorkspace.shared.frontmostApplication : nil
         // Never remap the editor itself; the shortcut recorder receives real input.
         guard (testCapture?.context.bundle ?? app?.bundleIdentifier) != Bundle.main.bundleIdentifier else { diagnostics.log("editor bypass: test shortcuts in another application"); return event }
         if let rule = match(stroke, app: app) {
@@ -623,10 +623,12 @@ extension EventTap {
     }
 
     private func simulate(_ stroke: Stroke, context: SelfTestContext, rules: [RemapRule], enabled: Bool = true,
-                          scope: ApplicationScope = ApplicationScope(systemWide: false, identifiers: [])) -> TestResult {
+                          scope: ApplicationScope = ApplicationScope(systemWide: false, identifiers: []),
+                          preparedIndex: [Stroke: [CompiledRule]]? = nil) -> TestResult {
         let sandbox = EventTap()
         sandbox.testCapture = TestCapture(context)
-        sandbox.rules = rules
+        if let preparedIndex { sandbox.index = preparedIndex }
+        else { sandbox.rules = rules }
         sandbox.enabled = enabled
         sandbox.scope = scope
         guard let capture = sandbox.testCapture, let original = CGEvent(source: sandbox.syntheticSource),
@@ -687,6 +689,14 @@ extension EventTap {
             "Physical keyboard/HID delivery, real app response, shell exit status and real AX focus are NOT verified.",
             ""
         ]
+        let otherRemappers = NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier).filter {
+            let id = $0.lowercased()
+            return ["karabiner", "hammerspoon", "bettertouchtool", "keyboardmaestro"].contains { id.contains($0) }
+        }
+        lines.append("Other visible remappers: \(otherRemappers.isEmpty ? "none detected (background helpers may remain)" : otherRemappers.joined(separator: ", "))")
+        lines.append("Kitty application installed: \(NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.kovidgoyal.kitty") != nil)")
+        lines.append("Kitty CLI at standard app path: \(FileManager.default.isExecutableFile(atPath: "/Applications/kitty.app/Contents/MacOS/kitten"))")
+        lines.append("")
         var passes = 0, failures = 0, skips = 0, shadowed = 0
         func record(_ ok: Bool, _ name: String, _ details: String = "") {
             if ok { passes += 1 } else { failures += 1 }
@@ -708,7 +718,7 @@ extension EventTap {
             let ok = result.matched == rule.id && result.strokes == expected && result.effects == effects && result.clean && result.modifierBalance
             record(ok, label, "app=\(context.bundle) input=\(rule.input.label) expected=\(expected.joined(separator: ", ")) actual=\(result.strokes.joined(separator: ", ")) effects=\(result.effects.joined(separator: ",")) dry-run=\(!effects.isEmpty) cleanup=\(result.clean) modifiersRestored=\(result.modifierBalance)")
             // Test real priority as well, without altering the live config.
-            let ordered = simulate(rule.input, context: context, rules: rules)
+            let ordered = simulate(rule.input, context: context, rules: rules, preparedIndex: self.index)
             if ordered.matched != rule.id {
                 shadowed += 1
                 let winner = rules.first { $0.id == ordered.matched }?.title ?? "(none)"
@@ -722,20 +732,20 @@ extension EventTap {
         let kitty = SelfTestContext(bundle: "net.kovidgoyal.kitty", path: "/Applications/kitty.app", values: ["accessibility.focused_ui_element.role_string": "AXTextArea"])
         for (name, code, flags) in [("Kitty Ctrl+D", UInt16(2), Modifiers.control), ("Kitty Ctrl+C", 8, Modifiers.control), ("Kitty Ctrl+Z", 6, Modifiers.control), ("Kitty Backspace", 51, UInt64(0))] {
             let stroke = Stroke(code: code, modifiers: flags)
-            let result = simulate(stroke, context: kitty, rules: rules)
+            let result = simulate(stroke, context: kitty, rules: rules, preparedIndex: self.index)
             let expected = [testStrokeDescription(stroke, down: true), testStrokeDescription(stroke, down: false)]
             record(result.strokes == expected && result.effects.isEmpty && result.clean, name, "expected unchanged; actual=\(result.strokes.joined(separator: ", ")); effects=\(result.effects.joined(separator: ","))")
         }
         let finderText = SelfTestContext(bundle: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app", values: ["accessibility.focused_ui_element.role_string": "AXTextField"])
         for (name, code, flags) in [("Finder text-field Backspace", UInt16(51), UInt64(0)), ("Finder text-field Shift+Backspace", 51, Modifiers.shift)] {
             let stroke = Stroke(code: code, modifiers: flags)
-            let result = simulate(stroke, context: finderText, rules: rules)
+            let result = simulate(stroke, context: finderText, rules: rules, preparedIndex: self.index)
             let expected = [testStrokeDescription(stroke, down: true), testStrokeDescription(stroke, down: false)]
             record(result.strokes == expected && result.effects.isEmpty && result.clean, name, "expected unchanged; actual=\(result.strokes.joined(separator: ", ")); effects=\(result.effects.joined(separator: ","))")
         }
         let browser = SelfTestContext(bundle: "org.mozilla.nightly", path: "/Applications/Firefox Nightly.app", values: [:])
         for stroke in [Stroke(code: 8, modifiers: Modifiers.control), Stroke(code: 9, modifiers: Modifiers.command), Stroke(kind: "mouse", modifiers: Modifiers.control)] {
-            let result = simulate(stroke, context: browser, rules: rules, enabled: false, scope: scope)
+            let result = simulate(stroke, context: browser, rules: rules, enabled: false, scope: scope, preparedIndex: self.index)
             record(result.matched == nil && result.effects.isEmpty && result.strokes == [testStrokeDescription(stroke, down: true), testStrokeDescription(stroke, down: false)] && result.clean,
                    "paused \(stroke.label)", "expected unchanged")
         }
