@@ -44,3 +44,43 @@ Imported rule sets may overlap. In particular, Windows-style shortcut packs can 
 ## Verification
 
 Run swift test. CI compiles, tests, verifies architectures and signs the app before uploading a ZIP. Manual checks on Sonoma: physical and tap-to-click, Ctrl+Shift+click, regular and secondary clicks, app scopes, keyboard copy/paste and repeats, recording, Finder text vs file focus, command tap, launch at login, and coexistence with Karabiner.
+
+## Temporary diagnostics
+
+Menu bar → Diagnostics → Start diagnostics. Reproduce the problem, then stop and review/export the text report. Recording stops automatically after two minutes and stores at most 1,500 entries in memory. Ordinary unmodified keys unrelated to rules are omitted by default; a separate checkbox permits recording all delivered key codes for missing-key tests. Never type sensitive information while recording. Reports include shortcut codes, bundle IDs, rule names, match/rejection reasons, input/output and timing, event-tap recovery, and permission/login state. No text payloads, clipboard contents, window titles, mouse coordinates or shell bodies are collected. Review before sharing; no automatic upload. Discard clears the report; quitting clears memory. Only events delivered to the session event tap are observable.
+
+## Grouped rules and permission recovery
+
+Native configuration now uses a versioned `categories` array. Each category has a title and ordered rules; legacy flat arrays still load. Karabiner file titles become category names, and grouped Karabiner imports may use `categories` containing `title` and `rules`. Enable/disable entire categories, collapse them, or rename them in Settings. Rules retain their original global priority order even if a category appears more than once in storage. Existing flat rules are shown as Ungrouped because source categories were not retained by older versions.
+
+If the permission entry is visible despite an enabled switch in System Settings, the current executable may not be authorized. Quit Maccer, remove the old entry, add the installed copy from /Applications and enable it; check Input Monitoring as needed, then reopen. Maccer retries permission/tap setup while awaiting authorization (up to two minutes), and on app activation or wake. Once the active event tap is available, permission actions disappear. No permanent permission polling. Ad-hoc signed builds may need reauthorization after an update; no app can grant itself macOS privacy permissions.
+
+Category order can be changed through each category's menu; individual up/down buttons move rules within the selected category. Global priority numbers show the actual evaluation order. The app also inspects its installed event mask when possible to avoid declaring a mouse-only tap ready for keyboard remapping.
+
+Standalone JSON imports now explicitly form one category per file (using its title/description, or the filename for legacy arrays). Multi-category Maccer backups preserve their categories. Files are imported in natural filename order. To remove earlier imports, select the old rules or their category and delete them before importing. The rule list supports standard macOS multi-selection (Command-click, Shift-click), Select all / Deselect, and bulk enable, disable and delete. Category headers expose enable/disable directly and the category menu offers deletion.
+
+The Import JSON button opens a file picker directly and adds the selected files without replacing existing rules. Cancelling leaves existing rules intact.
+
+### Testing keyboard shortcuts
+
+Disable overlapping Karabiner complex modifications (quitting its settings window alone does not stop its background remapping). Maccer receives logical events after upstream keyboard transformations; it cannot recover an original Ctrl+C if another remapper already turned it into Cmd+C. Test outside Maccer's Settings window, which intentionally bypasses remaps. The menu exposes Input Monitoring and event-posting access separately, even if the event tap is running. The engine now sends explicit modifier transitions around remapped keyboard output, restores the original flags, and posts multi-action sequences downstream of its own event tap. Diagnostics report generated transitions and source process IDs; a matching rule is not proof that the destination app accepted the generated hotkey.
+
+### Pause, quit, and keyboard testing
+
+Pause remapping prevents new remaps while finishing any previously mapped key release. Closing Settings leaves the menu-bar app running; Quit Maccer terminates it and releases the event tap. A per-user instance lock prevents duplicate copies of this version from processing the same input. Maccer cannot change shortcuts already transformed by the keyboard, macOS modifier settings or another remapper. Diagnostic output includes the delivered keyboard type and explicit paused passthrough. Shell actions use the user's home directory and include common MacPorts/Homebrew binary directories in PATH; stdout and stderr are discarded to protect privacy. Finder's editable controls are excluded more conservatively.
+
+## Releases and updates
+
+Stable releases are automatically published to GitHub Releases after a successful main-branch build, with a universal ZIP and SHA-256 checksum. Increment the bundle version before publishing a new release. Existing tags/releases are not overwritten.
+
+Menu bar → Updates → Check for updates uses GitHub's public release API directly. Optional automatic checks run after startup and daily; installation requires approval. No GitHub token, gh CLI, or account is required. Downloads are checksum-verified, the app bundle identifier/version and code signature are checked, and Developer ID installs require an update signed by the same Apple team. The installer replaces the installed app after Maccer exits, preserves Application Support, and restores the previous bundle if replacement or Launch Services opening fails. Install in a writable Applications folder. Ad-hoc builds are not independently publisher-signed; the updater trusts the official HTTPS repository release and its checksum.
+
+### Persistent macOS permissions
+
+The bundle identifier remains com.websterwh.maccer. Ad-hoc builds can lose TCC authorization whenever the executable changes. For a stable publisher identity, configure GitHub Actions secrets MACCER_CERTIFICATE_P12 (base64-encoded Developer ID Application certificate and private key), MACCER_CERTIFICATE_PASSWORD and MACCER_SIGN_IDENTITY. Optional notarization uses MACCER_APPLE_ID, MACCER_APPLE_TEAM_ID and MACCER_APPLE_APP_PASSWORD. Do not commit credentials. The first switch from an ad-hoc to Developer ID build can require reauthorization; consistent subsequent signing should normally preserve permission, subject to macOS. Until credentials are configured, releases are ad-hoc signed and not notarized.
+
+### Temporary automatic self-test
+
+Disable overlapping remappers and use Diagnostics → Run automatic self-test. A tagged F20 key release checks whether the live session callback receives posted events (no key-down is sent). Each enabled rule is then exercised in an isolated copy of the real event engine, using a synthesized matching app/focus/variable context. It captures keyboard and mouse output and records shell/app actions without executing them. It checks output, held-state cleanup, modifier restoration, actual rule priority in that context, paused input and terminal/Finder regressions. Save the preview as Maccer-self-test.txt. Disabled rules and contexts that cannot be synthesized are explicitly skipped. This does not verify physical HID input, actual application behavior or shell commands; there is no upload or configuration change. The temporary test implementation can be removed after troubleshooting.
+
+The automatic self-test now checks known positive and negative controls before evaluating installed rules. If the harness cannot actually transform a known shortcut or capture a dry-run shell action, it reports an invalid test instead of misclassifying every installed rule. CI runs the same isolated controls against the compiled macOS binary; no live event posting or permission prompts are needed for those controls.

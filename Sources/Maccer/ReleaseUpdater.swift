@@ -1,0 +1,232 @@
+import AppKit
+import CryptoKit
+import Foundation
+import MaccerCore
+
+/// Public GitHub releases: no credentials, CLI or third-party updater runtime.
+final class ReleaseUpdater {
+    private let repo = "websterwh/maccer"
+    private var timer: Timer?
+    private var busy = false
+    private var offeredTag: String?
+    private struct Release: Decodable {
+        let tag_name: String
+        let draft: Bool
+        let prerelease: Bool
+        let assets: [Asset]
+        struct Asset: Decodable { let name: String; let browser_download_url: URL }
+    }
+
+    func configure(automatic: Bool) {
+        timer?.invalidate()
+        timer = nil
+        guard automatic else { return }
+        let next = Timer(timeInterval: 86400, repeats: true) { [weak self] _ in self?.check(manual: false) }
+        timer = next
+        RunLoop.main.add(next, forMode: .common)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.timer != nil else { return }
+            self.check(manual: false)
+        }
+    }
+
+    func check(manual: Bool) {
+        guard !busy else { return }
+        busy = true
+        let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.busy = false }
+            do {
+                let url = URL(string: "https://api.github.com/repos/\(self.repo)/releases/latest")!
+                var request = URLRequest(url: url, timeoutInterval: 30)
+                request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                request.setValue("Maccer/\(current)", forHTTPHeaderField: "User-Agent")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                try Self.checkResponse(response)
+                let release = try JSONDecoder().decode(Release.self, from: data)
+                let names = Set(release.assets.map(\.name))
+                guard !release.draft, !release.prerelease,
+                      let latest = ReleaseVersion(release.tag_name), let installed = ReleaseVersion(current),
+                      names.contains("Maccer.zip"), names.contains("Maccer.zip.sha256") else {
+                    throw RuleError.invalid("No complete stable release is available.")
+                }
+                guard latest > installed else {
+                    if manual { self.inform("Maccer is up to date", "Installed version: \(current)") }
+                    return
+                }
+                guard manual || (self.timer != nil && self.offeredTag != release.tag_name) else { return }
+                self.offeredTag = release.tag_name
+                self.offer(release)
+            } catch {
+                if manual { self.inform("Could not check for updates", error.localizedDescription) }
+            }
+        }
+    }
+
+    private func offer(_ release: Release) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Maccer \(release.tag_name) is available"
+        alert.informativeText = "Download the GitHub release, verify its checksum and code signature, then install and restart Maccer? Your remapping configuration stays in Application Support."
+        alert.addButton(withTitle: "Download and install")
+        alert.addButton(withTitle: "Later")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let installed = Bundle.main.bundleURL.standardizedFileURL
+        let pid = ProcessInfo.processInfo.processIdentifier
+        // check() clears busy on returning; set it again on the next run-loop turn.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.busy else { return }
+            self.busy = true
+            Task { @MainActor in
+                defer { self.busy = false }
+                do {
+                    let stage = try await self.prepare(release, installed: installed)
+                    do {
+                        try self.install(stage: stage, installed: installed, pid: pid)
+                        NSApp.terminate(nil)
+                    } catch {
+                        try? FileManager.default.removeItem(at: stage)
+                        throw error
+                    }
+                } catch { self.inform("Could not install update", error.localizedDescription) }
+            }
+        }
+    }
+
+    private static func checkResponse(_ response: URLResponse) throws {
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              http.url?.scheme == "https" else { throw RuleError.invalid("GitHub returned an unsuccessful response.") }
+    }
+
+    private func assetURL(_ release: Release, name: String) throws -> URL {
+        let expected = "https://github.com/\(repo)/releases/download/\(release.tag_name)/\(name)"
+        guard let url = release.assets.first(where: { $0.name == name })?.browser_download_url,
+              url.absoluteString == expected else { throw RuleError.invalid("Unexpected release asset URL.") }
+        return url
+    }
+
+    private func prepare(_ release: Release, installed: URL) async throws -> URL {
+        let fm = FileManager.default
+        let parent = installed.deletingLastPathComponent()
+        guard installed.pathExtension == "app", !installed.path.contains("/AppTranslocation/"),
+              !installed.path.hasPrefix("/Volumes/"), fm.isWritableFile(atPath: parent.path) else {
+            throw RuleError.invalid("Move Maccer.app to a writable Applications folder before updating.")
+        }
+        let stage = parent.appendingPathComponent(".maccer-update-" + UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            let checksumURL = try assetURL(release, name: "Maccer.zip.sha256")
+            let (checksumData, checksumResponse) = try await URLSession.shared.data(from: checksumURL)
+            try Self.checkResponse(checksumResponse)
+            guard checksumData.count <= 1024, let checksum = String(data: checksumData, encoding: .utf8) else {
+                throw RuleError.invalid("Invalid checksum file.")
+            }
+            let expected = checksum.split(whereSeparator: \.isWhitespace).first.map(String.init)?.lowercased() ?? ""
+            guard expected.count == 64, expected.allSatisfy({ $0.isHexDigit }) else { throw RuleError.invalid("Invalid release checksum.") }
+            let asset = try assetURL(release, name: "Maccer.zip")
+            let (download, response) = try await URLSession.shared.download(from: asset)
+            try Self.checkResponse(response)
+            let zip = stage.appendingPathComponent("Maccer.zip")
+            try fm.moveItem(at: download, to: zip)
+            // Hash, unzip, and verify off the input event tap's main run loop.
+            let tag = release.tag_name
+            try await Task.detached(priority: .utility) {
+                let file = try FileHandle(forReadingFrom: zip)
+                defer { try? file.close() }
+                var hash = SHA256()
+                while let bytes = try file.read(upToCount: 1024 * 1024), !bytes.isEmpty { hash.update(data: bytes) }
+                let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+                guard actual == expected else { throw RuleError.invalid("Release checksum mismatch.") }
+                let extracted = stage.appendingPathComponent("extracted", isDirectory: true)
+                try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: false)
+                _ = try Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, extracted.path])
+                let app = extracted.appendingPathComponent("Maccer.app", isDirectory: true)
+                guard let bundle = Bundle(url: app), bundle.bundleIdentifier == "com.websterwh.maccer",
+                      let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                      let downloaded = ReleaseVersion(version), downloaded == ReleaseVersion(tag) else {
+                    throw RuleError.invalid("The downloaded app does not match the release.")
+                }
+                _ = try Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+                let info = try Self.run("/usr/bin/codesign", ["-dv", "--verbose=4", installed.path])
+                guard let signatureInfo = String(data: info, encoding: .utf8),
+                      let line = signatureInfo.split(separator: "\n").first(where: { $0.hasPrefix("TeamIdentifier=") }) else {
+                    throw RuleError.invalid("Could not identify the installed app signature.")
+                }
+                let team = String(line.dropFirst("TeamIdentifier=".count))
+                if team != "not set" {
+                    guard team.count == 10, team.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) }) else {
+                        throw RuleError.invalid("Unexpected signing team.")
+                    }
+                    let requirement = "anchor apple generic and identifier \"com.websterwh.maccer\" and certificate leaf[subject.OU] = \"\(team)\""
+                    _ = try Self.run("/usr/bin/codesign", ["--verify", "--strict", "-R", requirement, app.path])
+                }
+            }.value
+            return stage
+        } catch {
+            try? fm.removeItem(at: stage)
+            throw error
+        }
+    }
+
+    private func install(stage: URL, installed: URL, pid: Int32) throws {
+        // Keep the old bundle until Launch Services accepts the replacement.
+        // The helper waits for this process to release its input tap and lock.
+        let script = """
+        set -eu
+        pid="$1"; stage="$2"; app="$3"
+        new="$stage/extracted/Maccer.app"
+        backup="$stage/previous.app"
+        i=0
+        while /bin/kill -0 "$pid" 2>/dev/null; do
+          i=$((i+1)); [ "$i" -lt 150 ] || exit 1
+          /bin/sleep 0.2
+        done
+        /bin/mv "$app" "$backup"
+        if ! /bin/mv "$new" "$app"; then
+          /bin/mv "$backup" "$app"
+          /usr/bin/open -n "$app" || true
+          exit 1
+        fi
+        if ! /usr/bin/open -n "$app"; then
+          /bin/mv "$app" "$stage/failed.app"
+          /bin/mv "$backup" "$app"
+          /usr/bin/open -n "$app" || true
+          exit 1
+        fi
+        /bin/rm -rf "$stage"
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script, "maccer-update", String(pid), stage.path, installed.path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+    }
+
+    private static func run(_ executable: String, _ arguments: [String]) throws -> Data {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw RuleError.invalid("\(URL(fileURLWithPath: executable).lastPathComponent) failed (exit \(process.terminationStatus)).")
+        }
+        return data
+    }
+
+    private func inform(_ title: String, _ detail: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.runModal()
+    }
+}

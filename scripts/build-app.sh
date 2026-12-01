@@ -22,7 +22,13 @@ iconutil -c icns "$iconset" -o "$app/Contents/Resources/Maccer.icns"
 rm -rf "$iconset"
 chmod 755 "$app/Contents/MacOS/Maccer"
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+identity="${MACCER_SIGN_IDENTITY:--}"
+if [[ "$identity" == "-" ]]; then
+  codesign --force --sign - "$app"
+else
+  codesign --force --sign "$identity" --options runtime --timestamp "$app"
+fi
 codesign --verify --strict "$app"
+rm -f "$PWD/dist/Maccer.zip"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$PWD/dist/Maccer.zip"
 echo "Built $app and dist/Maccer.zip"

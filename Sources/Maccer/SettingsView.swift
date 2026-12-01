@@ -5,63 +5,137 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @ObservedObject var store: RuleStore
-    @State private var selection: UUID?
+    @State private var selection: Set<UUID> = []
     @State private var editing: RemapRule?
     @State private var search = ""
+    @FocusState private var searchFocused: Bool
+    @State private var category: String?
+    @State private var collapsed: Set<String> = []
+    @State private var rename = ""
+    @State private var renaming = false
+
+    private var visibleCategories: [String] {
+        store.categories.filter { category == nil || category == $0 }
+    }
     private var filtered: [RemapRule] {
-        store.rules.filter { search.isEmpty || ($0.title + " " + $0.input.label + " " + $0.actions.map(\.label).joined(separator: " ")).localizedCaseInsensitiveContains(search) }
+        store.rules.filter { rule in
+            (category == nil || rule.categoryName == category) &&
+                (search.isEmpty || (rule.categoryName + " " + rule.title + " " + rule.input.label + " " + rule.actions.map(\.label).joined(separator: " ")).localizedCaseInsensitiveContains(search))
+        }
+    }
+    private var visibleIDs: Set<UUID> {
+        Set(filtered.filter { !search.isEmpty || !collapsed.contains($0.categoryName) }.map(\.id))
+    }
+    private var selectedRule: RemapRule? {
+        guard selection.count == 1, let id = selection.first else { return nil }
+        return store.rules.first { $0.id == id }
+    }
+    private func selectAll() {
+        // Include every matching row, even if its category was collapsed.
+        collapsed.subtract(visibleCategories)
+        selection = Set(filtered.map(\.id))
+    }
+    private func deleteSelection() {
+        if store.delete(selection) { selection = [] }
+    }
+    private func toggleCategory(_ name: String) {
+        if collapsed.contains(name) { collapsed.remove(name) }
+        else {
+            collapsed.insert(name)
+            selection.subtract(store.rules.filter { $0.categoryName == name }.map(\.id))
+        }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Remappings").font(.largeTitle.bold())
-                    Text("First matching enabled rule wins.").foregroundStyle(.secondary)
+                    Text("First matching rule wins.").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Import JSON…") { store.importFiles() }
+                Button("Import JSON…") {
+                    store.importFiles()
+                }.fixedSize().disabled(store.importing)
+                    .help("Choose JSON files and add their categories")
                 Button("Export…") { store.exportFiles() }
-                Button { editing = RemapRule(title: "New remapping", input: Stroke(code: 8, modifiers: Modifiers.control), actions: [Action(stroke: Stroke(code: 8, modifiers: Modifiers.command))]) } label: {
-                    Label("New rule", systemImage: "plus")
-                }.buttonStyle(.borderedProminent)
+                Button {
+                    var rule = RemapRule(title: "New remapping", input: Stroke(code: 8, modifiers: Modifiers.control), actions: [Action(stroke: Stroke(code: 8, modifiers: Modifiers.command))])
+                    rule.category = category ?? "Custom remaps"
+                    editing = rule
+                } label: { Label("New rule", systemImage: "plus") }.buttonStyle(.borderedProminent)
             }
             HStack {
-                TextField("Search rules", text: $search).textFieldStyle(.roundedBorder)
+                TextField("Search rules", text: $search).textFieldStyle(.roundedBorder).focused($searchFocused)
                 Text("\(store.rules.filter(\.enabled).count) enabled / \(store.rules.count)").foregroundStyle(.secondary)
-                Menu("Enable / disable") {
-                    Button("Enable all") { store.setAll(true) }
-                    Button("Disable all") { store.setAll(false) }
+                Button("Enable all") { store.setAll(true) }.disabled(store.rules.isEmpty)
+                Button("Disable all") { store.setAll(false) }.disabled(store.rules.isEmpty)
+            }
+            HStack(spacing: 10) {
+                Picker("Category", selection: $category) {
+                    Text("All categories").tag(nil as String?)
+                    ForEach(store.categories, id: \.self) { name in Text(name).tag(Optional(name)) }
+                }.frame(maxWidth: 390)
+                if let category {
+                    Button("Rename…") { rename = category; renaming = true }
                 }
+                Spacer()
+                Button("Select all") { selectAll() }
+                    .keyboardShortcut(searchFocused ? nil : KeyboardShortcut("a", modifiers: .command))
+                    .disabled(filtered.isEmpty)
+                if !selection.isEmpty { Button("Deselect") { selection = [] } }
             }
             List(selection: $selection) {
-                ForEach(filtered) { rule in
-                    HStack(spacing: 10) {
-                        Toggle("", isOn: Binding(get: { rule.enabled }, set: { store.setEnabled(rule.id, $0) })).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(rule.title).fontWeight(.medium).lineLimit(1)
-                            HStack(spacing: 6) {
-                                Text(rule.input.label).font(.system(.caption, design: .monospaced))
-                                Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
-                                Text((rule.alone.isEmpty ? rule.actions : rule.alone).map(\.label).joined(separator: " → ")).font(.system(.caption, design: .monospaced)).lineLimit(1)
-                            }.foregroundStyle(.secondary)
+                ForEach(visibleCategories, id: \.self) { name in
+                    let group = filtered.filter { $0.categoryName == name }
+                    if !group.isEmpty {
+                        Section {
+                            if !collapsed.contains(name) || !search.isEmpty {
+                                ForEach(group) { rule in
+                                    ruleRow(rule).tag(rule.id)
+                                }
+                            }
+                        } header: {
+                            categoryHeader(name)
                         }
-                        Spacer()
-                        if !rule.conditions.isEmpty { Text("\(rule.conditions.count) conditions").font(.caption).foregroundStyle(.secondary) }
-                        if store.hasShell(rule) { Image(systemName: "terminal").help("Runs a shell command") }
-                    }.tag(rule.id).contentShape(Rectangle()).onTapGesture(count: 2) { editing = rule }
+                    }
                 }
-            }.overlay {
-                if filtered.isEmpty { Text(store.rules.isEmpty ? "Import Karabiner JSON or create a new rule." : "No matching rules").foregroundStyle(.secondary).allowsHitTesting(false) }
             }
-            HStack {
-                Button { if let id = selection { store.move(id, by: -1) } } label: { Image(systemName: "chevron.up") }.disabled(selection == nil || !search.isEmpty).help("Increase priority")
-                Button { if let id = selection { store.move(id, by: 1) } } label: { Image(systemName: "chevron.down") }.disabled(selection == nil || !search.isEmpty).help("Decrease priority")
-                Button("Edit…") { editing = store.rules.first { $0.id == selection } }.disabled(selection == nil)
-                Button("Delete", role: .destructive) { if let id = selection { store.delete(id); selection = nil } }.disabled(selection == nil)
+            .listStyle(.inset)
+            .overlay {
+                if filtered.isEmpty {
+                    Text(store.rules.isEmpty ? "Import Karabiner JSON or create a new rule." : "No matching rules").foregroundStyle(.secondary).allowsHitTesting(false)
+                }
+            }
+            .onDeleteCommand { deleteSelection() }
+            HStack(spacing: 8) {
+                Text(selection.isEmpty ? "Test shortcuts outside this window." : "\(selection.count) selected").font(.caption).foregroundStyle(.secondary)
+                Button { if let rule = selectedRule { store.move(rule.id, by: -1) } } label: { Image(systemName: "chevron.up") }.disabled(selectedRule == nil || !search.isEmpty).help("Increase priority")
+                Button { if let rule = selectedRule { store.move(rule.id, by: 1) } } label: { Image(systemName: "chevron.down") }.disabled(selectedRule == nil || !search.isEmpty).help("Decrease priority")
+                Button("Edit…") { editing = selectedRule }.disabled(selectedRule == nil)
                 Spacer()
-                Text("Ctrl-click scope is also available in the menu bar.").font(.caption).foregroundStyle(.secondary)
+                if !selection.isEmpty {
+                    Button("Enable selected") { store.setSelected(selection, enabled: true) }
+                    Button("Disable selected") { store.setSelected(selection, enabled: false) }
+                    Button("Delete selected", role: .destructive) { deleteSelection() }
+                }
             }
-        }.padding(20).frame(minWidth: 720, minHeight: 480)
+        }.padding(20).frame(minWidth: 780, minHeight: 480)
+            .onChange(of: category) { _ in selection = [] }
+            .onChange(of: search) { _ in selection.formIntersection(visibleIDs) }
+            .onChange(of: store.rules) { _ in
+                selection.formIntersection(visibleIDs)
+                if let category, !store.categories.contains(category) { self.category = nil }
+            }
+            .alert("Rename category", isPresented: $renaming) {
+                TextField("Category name", text: $rename)
+                Button("Cancel", role: .cancel) {}
+                Button("Save") {
+                    if let old = category {
+                        let newName = rename.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !newName.isEmpty { store.renameCategory(old, to: newName); category = newName }
+                    }
+                }
+            }
             .sheet(item: $editing) { rule in
                 RuleEditor(rule: rule) { updated in
                     if updated.enabled && store.hasShell(updated) && !store.confirmShell() { return }
@@ -72,6 +146,60 @@ struct SettingsView: View {
             .alert("Maccer", isPresented: Binding(get: { store.message != nil }, set: { if !$0 { store.message = nil } })) {
                 Button("OK") { store.message = nil }
             } message: { Text(store.message ?? "") }
+    }
+
+    private func ruleRow(_ rule: RemapRule) -> some View {
+        // Leave the label and row background to native List selection. An
+        // onTapGesture here competes with macOS Command/Shift-click selection.
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(rule.title).fontWeight(.medium).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(rule.input.label).font(.system(.caption, design: .monospaced))
+                    Image(systemName: "arrow.right").font(.caption)
+                    Text((rule.alone.isEmpty ? rule.actions : rule.alone).map(\.label).joined(separator: " → ")).font(.system(.caption, design: .monospaced)).lineLimit(1)
+                }.foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let position = store.rules.firstIndex(where: { $0.id == rule.id }) {
+                Text("#\(position + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).help("Global rule priority")
+            }
+            if store.hasShell(rule) { Image(systemName: "terminal").help("Runs a shell command") }
+            Toggle("", isOn: Binding(get: { rule.enabled }, set: { store.setEnabled(rule.id, $0) }))
+                .labelsHidden().toggleStyle(.switch).controlSize(.small).buttonStyle(.borderless)
+            Button { editing = rule } label: { Image(systemName: "pencil") }
+                .buttonStyle(.borderless).help("Edit rule")
+        }.contentShape(Rectangle())
+    }
+
+    private func categoryHeader(_ name: String) -> some View {
+        let group = store.rules.filter { $0.categoryName == name }
+        return HStack(spacing: 8) {
+            Button { toggleCategory(name) } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: collapsed.contains(name) ? "chevron.right" : "chevron.down")
+                    Text(name).fontWeight(.semibold).lineLimit(1)
+                }
+            }.buttonStyle(.plain).help("Expand or collapse category")
+            Spacer(minLength: 4)
+            Text("\(group.filter(\.enabled).count)/\(group.count)").font(.caption).foregroundStyle(.secondary)
+            Button("Enable all") { store.setCategory(name, enabled: true) }
+                .buttonStyle(.borderless).controlSize(.small).disabled(group.allSatisfy(\.enabled))
+            Button("Disable all") { store.setCategory(name, enabled: false) }
+                .buttonStyle(.borderless).controlSize(.small).disabled(group.allSatisfy { !$0.enabled })
+            Menu {
+                Button("Select category rules") {
+                    collapsed.remove(name)
+                    selection = Set(filtered.filter { $0.categoryName == name }.map(\.id))
+                }
+                Button("Move category up") { store.moveCategory(name, by: -1) }
+                Button("Move category down") { store.moveCategory(name, by: 1) }
+                Divider()
+                Button("Delete category", role: .destructive) {
+                    if store.delete(Set(group.map(\.id))) { selection = [] }
+                }
+            } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
+        }
     }
 }
 
@@ -84,6 +212,7 @@ struct RuleEditor: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Edit remapping").font(.title2.bold())
             TextField("Rule name", text: $rule.title).textFieldStyle(.roundedBorder)
+            TextField("Category", text: Binding(get: { rule.categoryName }, set: { rule.category = $0 })).textFieldStyle(.roundedBorder)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     GroupBox("When I press") {
