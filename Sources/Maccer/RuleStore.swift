@@ -43,9 +43,11 @@ final class RuleStore: ObservableObject {
     }
     func delete(_ id: UUID) { commit(rules.filter { $0.id != id }) }
     func move(_ id: UUID, by offset: Int) {
-        guard let i = rules.firstIndex(where: { $0.id == id }), rules.indices.contains(i + offset) else { return }
+        guard let i = rules.firstIndex(where: { $0.id == id }) else { return }
+        let indices = rules.indices.filter { rules[$0].categoryName == rules[i].categoryName }
+        guard let position = indices.firstIndex(of: i), indices.indices.contains(position + offset) else { return }
         var next = rules
-        next.swapAt(i, i + offset)
+        next.swapAt(i, indices[position + offset])
         commit(next)
     }
     func setEnabled(_ id: UUID, _ enabled: Bool) {
@@ -61,6 +63,13 @@ final class RuleStore: ObservableObject {
     var categories: [String] {
         var seen = Set<String>()
         return rules.map(\.categoryName).filter { seen.insert($0).inserted }
+    }
+    func moveCategory(_ name: String, by offset: Int) {
+        var order = categories
+        guard let i = order.firstIndex(of: name), order.indices.contains(i + offset) else { return }
+        order.swapAt(i, i + offset)
+        // Explicit category reorder sets priority for all rules in the category.
+        commit(order.flatMap { category in rules.filter { $0.categoryName == category } })
     }
     func setCategory(_ name: String, enabled: Bool) {
         if enabled && rules.contains(where: { $0.categoryName == name && !$0.enabled && hasShell($0) }) && !confirmShell() { return }

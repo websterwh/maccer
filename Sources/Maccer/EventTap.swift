@@ -38,6 +38,7 @@ final class EventTap {
     @discardableResult
     func start() -> Bool {
         if isRunning { return true }
+        guard AXIsProcessTrusted() else { diagnostics.log("event tap blocked: Accessibility not granted"); return false }
         stop()
         let events: [CGEventType] = [.keyDown, .keyUp, .flagsChanged,
             .leftMouseDown, .leftMouseUp, .leftMouseDragged,
@@ -63,8 +64,35 @@ final class EventTap {
         source = newSource
         CFRunLoopAddSource(CFRunLoopGetMain(), newSource, .commonModes)
         CGEvent.tapEnable(tap: newPort, enable: true)
+        let keyboardMask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        if let actual = installedMask() {
+            diagnostics.log("event tap mask=0x\(String(actual, radix: 16)) expected=0x\(String(mask, radix: 16))")
+            if actual & keyboardMask != keyboardMask {
+                diagnostics.log("event tap missing keyboard event types; waiting for permissions")
+                stop()
+                return false
+            }
+        } else {
+            diagnostics.log("event tap mask unavailable")
+        }
         diagnostics.log("event tap started: \(isRunning)")
         return isRunning
+    }
+
+    /// macOS may remove unauthorized events from the requested mask.
+    private func installedMask() -> CGEventMask? {
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success, count > 0, count < 4096 else { return nil }
+        let list = UnsafeMutablePointer<CGEventTapInformation>.allocate(capacity: Int(count))
+        defer { list.deallocate() }
+        let capacity = count
+        guard CGGetEventTapList(capacity, list, &count) == .success else { return nil }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let matches = UnsafeBufferPointer(start: list, count: Int(min(count, capacity))).filter {
+            $0.tappingProcess == pid && $0.tapPoint == .cgSessionEventTap && $0.options == .defaultTap && $0.enabled
+        }
+        guard matches.count == 1 else { return nil }
+        return matches[0].eventsOfInterest
     }
 
     func stop() {

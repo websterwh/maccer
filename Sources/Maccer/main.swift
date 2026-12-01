@@ -86,8 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Quit Maccer", #selector(quit), to: menu, key: "q")
         statusItem.menu = menu
 
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated), name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated), name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         checkPermissions()
         if !AXIsProcessTrusted() && !tap.isRunning { requestPermission() }
     }
@@ -106,16 +106,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) { checkPermissions() }
 
-    @objc private func workspaceActivated() { checkPermissions() }
+    @objc private func workspaceActivated(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.checkPermissions() }
+    }
 
     private func checkPermissions() {
         guard statusItem != nil else { return }
         let ax = AXIsProcessTrusted()
         let listen = CGPreflightListenEventAccess()
         let post = CGPreflightPostEventAccess()
-        if !tap.isRunning && (ax || listen || post) {
-            _ = tap.start()
-        }
+        if !ax && tap.isRunning { tap.stop() }
+        if ax && !tap.isRunning { _ = tap.start() }
         let state = "AX=\(ax) listen=\(listen) post=\(post) tap=\(tap.isRunning)"
         if state != lastPermissionState {
             tap.diagnostics.log("permission status: \(state)")
@@ -156,7 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enabled.state = tap.enabled ? .on : .off
         scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
         rebuildScopeMenu()
-        permission.isHidden = ax || tap.isRunning
+        permission.isHidden = ax
         inputPermission.isHidden = listen || tap.isRunning
         permissionHelp.isHidden = tap.isRunning
         retry.isHidden = tap.isRunning
@@ -342,6 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func retryTap() {
         permissionAttempts = 0
+        if !AXIsProcessTrusted() { requestPermission(); return }
         if !tap.isRunning { _ = tap.start() }
         checkPermissions()
     }

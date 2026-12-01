@@ -55,7 +55,11 @@ struct SettingsView: View {
                 if let category {
                     Button("Enable category") { store.setCategory(category, enabled: true) }
                     Button("Disable category") { store.setCategory(category, enabled: false) }
-                    Button("Rename…") { rename = category; renaming = true }
+                    Menu("Category actions") {
+                        Button("Rename…") { rename = category; renaming = true }
+                        Button("Move category up") { store.moveCategory(category, by: -1) }
+                        Button("Move category down") { store.moveCategory(category, by: 1) }
+                    }
                 }
                 Spacer()
             }
@@ -77,6 +81,9 @@ struct SettingsView: View {
                             }.foregroundStyle(.secondary)
                         }
                         Spacer()
+                        if let position = store.rules.firstIndex(where: { $0.id == rule.id }) {
+                            Text("#\(position + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).help("Global rule priority")
+                        }
                         if !rule.conditions.isEmpty { Text("\(rule.conditions.count) conditions").font(.caption).foregroundStyle(.secondary) }
                         if store.hasShell(rule) { Image(systemName: "terminal").help("Runs a shell command") }
                     }.tag(rule.id).contentShape(Rectangle()).onTapGesture(count: 2) { editing = rule }
@@ -94,6 +101,8 @@ struct SettingsView: View {
                                 Menu {
                                     Button("Enable all in category") { store.setCategory(name, enabled: true) }
                                     Button("Disable all in category") { store.setCategory(name, enabled: false) }
+                                    Button("Move category up") { store.moveCategory(name, by: -1) }
+                                    Button("Move category down") { store.moveCategory(name, by: 1) }
                                 } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
                             }
                         }
