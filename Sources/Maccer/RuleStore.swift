@@ -41,7 +41,28 @@ final class RuleStore: ObservableObject {
             commit(next)
         } catch { message = error.localizedDescription }
     }
-    func delete(_ id: UUID) { commit(rules.filter { $0.id != id }) }
+    @discardableResult
+    func delete(_ ids: Set<UUID>) -> Bool {
+        let count = rules.filter { ids.contains($0.id) }.count
+        guard count > 0 else { return false }
+        let alert = NSAlert()
+        alert.messageText = count == 1 ? "Delete selected rule?" : "Delete \(count) selected rules?"
+        alert.informativeText = "Only Maccer's remapping configuration will be changed."
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        commit(rules.filter { !ids.contains($0.id) })
+        return !rules.contains { ids.contains($0.id) }
+    }
+    func setSelected(_ ids: Set<UUID>, enabled: Bool) {
+        guard !ids.isEmpty else { return }
+        if enabled && rules.contains(where: { ids.contains($0.id) && !$0.enabled && hasShell($0) }) && !confirmShell() { return }
+        commit(rules.map { rule in
+            var copy = rule
+            if ids.contains(rule.id) { copy.enabled = enabled }
+            return copy
+        })
+    }
     func move(_ id: UUID, by offset: Int) {
         guard let i = rules.firstIndex(where: { $0.id == id }) else { return }
         let indices = rules.indices.filter { rules[$0].categoryName == rules[i].categoryName }
@@ -113,9 +134,9 @@ final class RuleStore: ObservableObject {
         var next = replace ? [] : rules
         var warnings: [String] = []
         var count = 0
-        for url in panel.urls {
+        for url in panel.urls.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
             do {
-                let result = try RuleImporter.decode(Data(contentsOf: url))
+                let result = try RuleImporter.decodeFile(Data(contentsOf: url), filename: url.deletingPathExtension().lastPathComponent)
                 for var rule in result.rules {
                     rule.id = UUID()
                     rule.enabled = false
@@ -132,7 +153,9 @@ final class RuleStore: ObservableObject {
         }
         let alert = NSAlert()
         alert.messageText = "Imported \(count) rules (disabled)"
-        alert.informativeText = "Review the rules, order them as needed, and enable them when ready." +
+        let importedNames = next.suffix(count).map(\.categoryName)
+        let groupCount = Set(importedNames).count
+        alert.informativeText = "Imported into \(groupCount) categories. Review the rules, order them as needed, and enable them when ready." +
             (warnings.isEmpty ? "" : "\n\nSkipped \(warnings.count) unsupported entries.")
         if !warnings.isEmpty {
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 490, height: 180))

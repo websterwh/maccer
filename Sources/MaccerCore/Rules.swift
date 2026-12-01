@@ -139,6 +139,34 @@ public struct RuleDocument: Codable {
 
 public enum RuleImporter {
     typealias Object = [String: Any]
+    /// A standalone imported file is one category. Explicit multi-category
+    /// Maccer backups retain all their categories; old flat arrays use the file name.
+    public static func decodeFile(_ data: Data, filename: String) throws -> ImportResult {
+        var result = try decode(data)
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? Object
+        let fallback = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        func usable(_ title: String?) -> String? {
+            guard let name = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty, name != "Ungrouped" else { return nil }
+            return name
+        }
+        let fileTitle = usable(object?["category"] as? String) ??
+            usable(object?["title"] as? String) ??
+            usable(object?["description"] as? String) ??
+            usable(fallback) ?? "Imported rules"
+        let explicitGroups = object?["categories"] is [Object]
+        for index in result.rules.indices {
+            if explicitGroups {
+                if usable(result.rules[index].category) == nil {
+                    result.rules[index].category = fileTitle
+                }
+            } else {
+                result.rules[index].category = fileTitle
+            }
+        }
+        return result
+    }
+
     public static func decode(_ data: Data) throws -> ImportResult {
         let decoder = JSONDecoder()
         let nativeRules = (try? decoder.decode(RuleDocument.self, from: data))?.rules ??
