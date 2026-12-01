@@ -8,8 +8,15 @@ struct SettingsView: View {
     @State private var selection: UUID?
     @State private var editing: RemapRule?
     @State private var search = ""
+    @State private var category: String?
+    @State private var collapsed: Set<String> = []
+    @State private var rename = ""
+    @State private var renaming = false
+    private var visibleCategories: [String] {
+        store.categories.filter { name in category == nil || category == name }
+    }
     private var filtered: [RemapRule] {
-        store.rules.filter { search.isEmpty || ($0.title + " " + $0.input.label + " " + $0.actions.map(\.label).joined(separator: " ")).localizedCaseInsensitiveContains(search) }
+        store.rules.filter { (category == nil || $0.categoryName == category) && (search.isEmpty || ($0.categoryName + " " + $0.title + " " + $0.input.label + " " + $0.actions.map(\.label).joined(separator: " ")).localizedCaseInsensitiveContains(search)) }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -19,9 +26,16 @@ struct SettingsView: View {
                     Text("First matching enabled rule wins.").foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Import JSON…") { store.importFiles() }
+                Menu("Import JSON…") {
+                    Button("Add rules…") { store.importFiles() }
+                    Button("Replace all rules…") { store.importFiles(replace: true); category = nil; selection = nil }
+                }
                 Button("Export…") { store.exportFiles() }
-                Button { editing = RemapRule(title: "New remapping", input: Stroke(code: 8, modifiers: Modifiers.control), actions: [Action(stroke: Stroke(code: 8, modifiers: Modifiers.command))]) } label: {
+                Button {
+                    var rule = RemapRule(title: "New remapping", input: Stroke(code: 8, modifiers: Modifiers.control), actions: [Action(stroke: Stroke(code: 8, modifiers: Modifiers.command))])
+                    rule.category = category ?? "Custom remaps"
+                    editing = rule
+                } label: {
                     Label("New rule", systemImage: "plus")
                 }.buttonStyle(.borderedProminent)
             }
@@ -33,8 +47,25 @@ struct SettingsView: View {
                     Button("Disable all") { store.setAll(false) }
                 }
             }
+            HStack(spacing: 10) {
+                Picker("Category", selection: $category) {
+                    Text("All categories").tag(nil as String?)
+                    ForEach(store.categories, id: \.self) { name in Text(name).tag(Optional(name)) }
+                }.frame(maxWidth: 390)
+                if let category {
+                    Button("Enable category") { store.setCategory(category, enabled: true) }
+                    Button("Disable category") { store.setCategory(category, enabled: false) }
+                    Button("Rename…") { rename = category; renaming = true }
+                }
+                Spacer()
+            }
             List(selection: $selection) {
-                ForEach(filtered) { rule in
+                ForEach(visibleCategories, id: \.self) { name in
+                    let group = filtered.filter { $0.categoryName == name }
+                    if !group.isEmpty {
+                        Section {
+                            if !collapsed.contains(name) || !search.isEmpty {
+                                ForEach(group) { rule in
                     HStack(spacing: 10) {
                         Toggle("", isOn: Binding(get: { rule.enabled }, set: { store.setEnabled(rule.id, $0) })).labelsHidden().toggleStyle(.switch).controlSize(.small)
                         VStack(alignment: .leading, spacing: 5) {
@@ -49,6 +80,24 @@ struct SettingsView: View {
                         if !rule.conditions.isEmpty { Text("\(rule.conditions.count) conditions").font(.caption).foregroundStyle(.secondary) }
                         if store.hasShell(rule) { Image(systemName: "terminal").help("Runs a shell command") }
                     }.tag(rule.id).contentShape(Rectangle()).onTapGesture(count: 2) { editing = rule }
+                                }
+                            }
+                        } header: {
+                            HStack {
+                                Button {
+                                    if collapsed.contains(name) { collapsed.remove(name) } else { collapsed.insert(name) }
+                                } label: { Image(systemName: collapsed.contains(name) ? "chevron.right" : "chevron.down") }.buttonStyle(.borderless)
+                                Text(name).fontWeight(.semibold).lineLimit(1)
+                                Spacer()
+                                Text("\(store.rules.filter { $0.categoryName == name && $0.enabled }.count)/\(store.rules.filter { $0.categoryName == name }.count)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Menu {
+                                    Button("Enable all in category") { store.setCategory(name, enabled: true) }
+                                    Button("Disable all in category") { store.setCategory(name, enabled: false) }
+                                } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).fixedSize()
+                            }
+                        }
+                    }
                 }
             }.overlay {
                 if filtered.isEmpty { Text(store.rules.isEmpty ? "Import Karabiner JSON or create a new rule." : "No matching rules").foregroundStyle(.secondary).allowsHitTesting(false) }
@@ -62,6 +111,17 @@ struct SettingsView: View {
                 Text("Ctrl-click scope is also available in the menu bar.").font(.caption).foregroundStyle(.secondary)
             }
         }.padding(20).frame(minWidth: 720, minHeight: 480)
+            .onChange(of: category) { _ in selection = nil }
+            .alert("Rename category", isPresented: $renaming) {
+                TextField("Category name", text: $rename)
+                Button("Cancel", role: .cancel) {}
+                Button("Save") {
+                    if let old = category {
+                        let newName = rename.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !newName.isEmpty { store.renameCategory(old, to: newName); category = newName }
+                    }
+                }
+            }
             .sheet(item: $editing) { rule in
                 RuleEditor(rule: rule) { updated in
                     if updated.enabled && store.hasShell(updated) && !store.confirmShell() { return }
@@ -84,6 +144,7 @@ struct RuleEditor: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Edit remapping").font(.title2.bold())
             TextField("Rule name", text: $rule.title).textFieldStyle(.roundedBorder)
+            TextField("Category", text: Binding(get: { rule.categoryName }, set: { rule.category = $0 })).textFieldStyle(.roundedBorder)
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     GroupBox("When I press") {

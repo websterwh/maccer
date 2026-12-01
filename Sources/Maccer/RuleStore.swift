@@ -25,7 +25,7 @@ final class RuleStore: ObservableObject {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(next).write(to: file, options: .atomic)
+            try encoder.encode(RuleDocument(rules: next)).write(to: file, options: .atomic)
             rules = next
             onChange?(next)
         } catch { message = "Could not save rules: \(error.localizedDescription)" }
@@ -58,6 +58,27 @@ final class RuleStore: ObservableObject {
         if enabled && rules.contains(where: { hasShell($0) }) && !confirmShell() { return }
         commit(rules.map { rule in var copy = rule; copy.enabled = enabled; return copy })
     }
+    var categories: [String] {
+        var seen = Set<String>()
+        return rules.map(\.categoryName).filter { seen.insert($0).inserted }
+    }
+    func setCategory(_ name: String, enabled: Bool) {
+        if enabled && rules.contains(where: { $0.categoryName == name && !$0.enabled && hasShell($0) }) && !confirmShell() { return }
+        commit(rules.map { rule in
+            var copy = rule
+            if copy.categoryName == name { copy.enabled = enabled }
+            return copy
+        })
+    }
+    func renameCategory(_ name: String, to newName: String) {
+        let title = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, title != name else { return }
+        commit(rules.map { rule in
+            var copy = rule
+            if copy.categoryName == name { copy.category = title }
+            return copy
+        })
+    }
     func hasShell(_ rule: RemapRule) -> Bool { (rule.actions + rule.alone).contains { $0.kind == "shell" } }
     func confirmShell() -> Bool {
         let alert = NSAlert()
@@ -67,12 +88,20 @@ final class RuleStore: ObservableObject {
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn
     }
-    func importFiles() {
+    func importFiles(replace: Bool = false) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = true
         guard panel.runModal() == .OK else { return }
-        var next = rules
+        if replace && !rules.isEmpty {
+            let confirm = NSAlert()
+            confirm.messageText = "Replace all existing rules?"
+            confirm.informativeText = "This replaces your current configuration with the selected files. The imported rules start disabled. Export your current configuration first if you need a backup."
+            confirm.addButton(withTitle: "Replace")
+            confirm.addButton(withTitle: "Cancel")
+            guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        }
+        var next = replace ? [] : rules
         var warnings: [String] = []
         var count = 0
         for url in panel.urls {
@@ -87,7 +116,11 @@ final class RuleStore: ObservableObject {
                 warnings += result.warnings.map { url.lastPathComponent + ": " + $0 }
             } catch { warnings.append(url.lastPathComponent + ": " + error.localizedDescription) }
         }
-        if count > 0 { commit(next) }
+        if count > 0 && (!replace || warnings.isEmpty) { commit(next) }
+        if replace && !warnings.isEmpty {
+            message = "Replacement cancelled: some entries could not be imported. Existing rules were retained. " + warnings.joined(separator: "; ")
+            return
+        }
         let alert = NSAlert()
         alert.messageText = "Imported \(count) rules (disabled)"
         alert.informativeText = "Review the rules, order them as needed, and enable them when ready." +
@@ -112,7 +145,7 @@ final class RuleStore: ObservableObject {
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(rules).write(to: url, options: .atomic)
+            try encoder.encode(RuleDocument(rules: rules)).write(to: url, options: .atomic)
         } catch { message = error.localizedDescription }
     }
 }

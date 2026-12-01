@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import ServiceManagement
 import UniformTypeIdentifiers
 import MaccerCore
@@ -13,6 +14,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let diagnosticClear = NSMenuItem(title: "Discard report", action: #selector(clearDiagnostics), keyEquivalent: "")
     private let ruleStore = RuleStore()
     private var settingsWindow: NSWindow?
+    private var permissionRetry: Timer?
+    private var lastPermissionState = ""
+    private var permissionAttempts = 0
+    private let inputPermission = NSMenuItem(title: "Open Input Monitoring Settings…", action: #selector(requestInputPermission), keyEquivalent: "")
+    private let permissionHelp = NSMenuItem(title: "Permission troubleshooting…", action: #selector(showPermissionHelp), keyEquivalent: "")
     private let permission = NSMenuItem(title: "Request Accessibility Permission", action: #selector(requestPermission), keyEquivalent: "")
     private let retry = NSMenuItem(title: "Retry Event Tap", action: #selector(retryTap), keyEquivalent: "")
     private let defaults = UserDefaults.standard
@@ -61,6 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permission.target = self
         retry.target = self
         menu.addItem(permission)
+        inputPermission.target = self
+        permissionHelp.target = self
+        menu.addItem(inputPermission)
+        menu.addItem(permissionHelp)
         menu.addItem(retry)
         let diagnosticItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
         let diagnosticMenu = NSMenu(title: "Diagnostics")
@@ -76,15 +86,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Quit Maccer", #selector(quit), to: menu, key: "q")
         statusItem.menu = menu
 
-        if AXIsProcessTrusted() {
-            tap.start()
-        } else {
-            requestPermission()
-        }
-        refreshMenu()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated), name: NSWorkspace.didWakeNotification, object: nil)
+        checkPermissions()
+        if !AXIsProcessTrusted() && !tap.isRunning { requestPermission() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        permissionRetry?.invalidate()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         tap.stop()
     }
 
@@ -94,16 +104,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item)
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        if !tap.isRunning && AXIsProcessTrusted() { tap.start() }
+    func menuWillOpen(_ menu: NSMenu) { checkPermissions() }
+
+    @objc private func workspaceActivated() { checkPermissions() }
+
+    private func checkPermissions() {
+        guard statusItem != nil else { return }
+        let ax = AXIsProcessTrusted()
+        let listen = CGPreflightListenEventAccess()
+        let post = CGPreflightPostEventAccess()
+        if !tap.isRunning && (ax || listen || post) {
+            _ = tap.start()
+        }
+        let state = "AX=\(ax) listen=\(listen) post=\(post) tap=\(tap.isRunning)"
+        if state != lastPermissionState {
+            tap.diagnostics.log("permission status: \(state)")
+            lastPermissionState = state
+        }
         refreshMenu()
+        if tap.isRunning {
+            permissionRetry?.invalidate(); permissionRetry = nil
+            permissionAttempts = 0
+        } else if permissionRetry == nil && permissionAttempts < 60 {
+            let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.permissionAttempts += 1
+                self.checkPermissions()
+                if self.permissionAttempts >= 60 {
+                    self.permissionRetry?.invalidate(); self.permissionRetry = nil
+                }
+            }
+            permissionRetry = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
     }
 
     private func refreshMenu() {
-        if !AXIsProcessTrusted() {
-            status.title = "Accessibility permission required"
-        } else if !tap.isRunning {
-            status.title = "Event tap unavailable — retry"
+        let ax = AXIsProcessTrusted()
+        let listen = CGPreflightListenEventAccess()
+        if !tap.isRunning {
+            status.title = !ax ? "Accessibility permission required" : !listen ? "Input Monitoring permission required" : "Event tap unavailable — retry"
         } else {
             if !tap.enabled {
                 status.title = "Remapping paused"
@@ -116,8 +156,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         enabled.state = tap.enabled ? .on : .off
         scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
         rebuildScopeMenu()
-        permission.isHidden = AXIsProcessTrusted()
-        retry.isHidden = !AXIsProcessTrusted() || tap.isRunning
+        permission.isHidden = ax || tap.isRunning
+        inputPermission.isHidden = listen || tap.isRunning
+        permissionHelp.isHidden = tap.isRunning
+        retry.isHidden = tap.isRunning
         let nativeStatus = SMAppService.mainApp.status
         login.state = fallbackLoginEnabled || nativeStatus == .enabled ? .on : (nativeStatus == .requiresApproval ? .mixed : .off)
         login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
@@ -156,6 +198,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)
             Architecture: \(arch)
             Accessibility: \(AXIsProcessTrusted())
+            Input Monitoring: \(CGPreflightListenEventAccess())
+            Event posting: \(CGPreflightPostEventAccess())
             Event tap: \(self.tap.isRunning)
             Remapping enabled: \(self.tap.enabled)
             Rules: \(self.ruleStore.rules.filter(\.enabled).count) enabled / \(self.ruleStore.rules.count)
@@ -280,14 +324,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func requestPermission() {
+        guard !tap.isRunning && !AXIsProcessTrusted() else { checkPermissions(); return }
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        if AXIsProcessTrustedWithOptions(options) { tap.start() }
-        refreshMenu()
+        _ = AXIsProcessTrustedWithOptions(options)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(url) }
+        permissionAttempts = 0
+        checkPermissions()
+    }
+
+    @objc private func requestInputPermission() {
+        guard !tap.isRunning && !CGPreflightListenEventAccess() else { checkPermissions(); return }
+        _ = CGRequestListenEventAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") { NSWorkspace.shared.open(url) }
+        permissionAttempts = 0
+        checkPermissions()
     }
 
     @objc private func retryTap() {
-        if AXIsProcessTrusted() { tap.start() } else { requestPermission() }
-        refreshMenu()
+        permissionAttempts = 0
+        if !tap.isRunning { _ = tap.start() }
+        checkPermissions()
+    }
+
+    @objc private func showPermissionHelp() {
+        let alert = NSAlert()
+        alert.messageText = "Maccer cannot receive input events"
+        alert.informativeText = "Accessibility and Input Monitoring must authorize this installed copy. Move Maccer.app into Applications, quit other copies, remove the old Maccer entry from Privacy & Security → Accessibility, add the current copy, and enable it. Check Input Monitoring if necessary. Quit and reopen Maccer after granting access. Development builds are ad-hoc signed and macOS may invalidate permission on updates. Maccer cannot grant itself permission."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     @objc private func showSettings() {

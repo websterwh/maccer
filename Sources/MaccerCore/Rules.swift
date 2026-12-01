@@ -80,6 +80,8 @@ public struct RemapRule: Codable, Identifiable, Equatable {
     public var id = UUID()
     public var title: String
     public var enabled = true
+    public var category: String?
+    public var categoryName: String { category ?? "Ungrouped" }
     public var input: Stroke
     public var optional: UInt64 = 0
     public var conditions: [Condition] = []
@@ -104,10 +106,44 @@ public struct ImportResult {
     public var rules: [RemapRule] = []
     public var warnings: [String] = []
 }
+/// Groups are stored in contiguous priority order. Repeated category names
+/// are allowed so export never reorders existing overlapping shortcuts.
+public struct RuleDocument: Codable {
+    public struct Category: Codable {
+        public var title: String
+        public var rules: [RemapRule]
+    }
+    public var version = 1
+    public var categories: [Category]
+    public init(rules: [RemapRule]) {
+        categories = []
+        for rule in rules {
+            let title = rule.categoryName
+            var copy = rule
+            copy.category = nil
+            if categories.last?.title == title {
+                categories[categories.count - 1].rules.append(copy)
+            } else {
+                categories.append(Category(title: title, rules: [copy]))
+            }
+        }
+    }
+    public var rules: [RemapRule] {
+        categories.flatMap { group in
+            group.rules.map { rule in
+                var copy = rule; copy.category = group.title; return copy
+            }
+        }
+    }
+}
+
 public enum RuleImporter {
     typealias Object = [String: Any]
     public static func decode(_ data: Data) throws -> ImportResult {
-        if let native = try? JSONDecoder().decode([RemapRule].self, from: data) {
+        let decoder = JSONDecoder()
+        let nativeRules = (try? decoder.decode(RuleDocument.self, from: data))?.rules ??
+            (try? decoder.decode([RemapRule].self, from: data))
+        if let native = nativeRules {
             var result = ImportResult()
             for rule in native {
                 do { try validate(rule); result.rules.append(rule) }
@@ -116,18 +152,29 @@ public enum RuleImporter {
             return result
         }
         guard let root = try JSONSerialization.jsonObject(with: data) as? Object else { throw RuleError.invalid("Expected a Karabiner rule file or a Maccer rule array") }
-        let groups: [Object]
-        if let rules = root["rules"] as? [Object] { groups = rules }
-        else if root["manipulators"] != nil { groups = [root] }
-        else { throw RuleError.invalid("No rules or manipulators found") }
+        var groups: [(Object, String)] = []
+        if let categories = root["categories"] as? [Object] {
+            for category in categories {
+                guard let title = category["title"] as? String, let rules = category["rules"] as? [Object] else {
+                    throw RuleError.invalid("Malformed category")
+                }
+                groups += rules.map { ($0, title) }
+            }
+        } else if let rules = root["rules"] as? [Object] {
+            let title = root["title"] as? String ?? "Imported rules"
+            groups = rules.map { ($0, $0["category"] as? String ?? title) }
+        } else if root["manipulators"] != nil {
+            groups = [(root, root["category"] as? String ?? root["description"] as? String ?? "Imported rules")]
+        } else { throw RuleError.invalid("No rules or manipulators found") }
         var result = ImportResult()
-        for group in groups {
+        for (group, category) in groups {
             let title = group["description"] as? String ?? "Imported rule"
             guard let list = group["manipulators"] as? [Object] else { result.warnings.append(title + ": missing manipulators"); continue }
             for m in list {
                 let name = m["description"] as? String ?? title
                 do {
-                    let rule = try parse(m, name: name)
+                    var rule = try parse(m, name: name)
+                    rule.category = category
                     try validate(rule)
                     result.rules.append(rule)
                 } catch { result.warnings.append(name + ": " + error.localizedDescription) }
