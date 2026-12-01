@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import ApplicationServices
 import CoreGraphics
 import MaccerCore
@@ -50,6 +51,11 @@ final class EventTap {
     private var testCapture: TestCapture?
     private var probeToken: Int64?
     private var probeReceived = false
+    private var kittyTrace: [String]?
+    private var kittyTraceTimer: Timer?
+    private var kittyTraceDeadline: TimeInterval = 0
+    private var kittyTraceStatus: String?
+    private var kittyTraceID: UUID?
     private let marker = Int64(0x4D4143434552)
     private let syntheticSource = CGEventSource(stateID: .privateState)
     private struct Held {
@@ -313,11 +319,15 @@ final class EventTap {
 
     private func runActionProcess(kind: String, executable: String, arguments: [String]) {
         let session = diagnostics.active ? diagnostics.sessionID : nil
+        let traceID = kittyTraceID
         let report: (String) -> Void = { [weak self] message in
-            guard let session else { return }
+            guard session != nil || traceID != nil else { return }
             DispatchQueue.main.async {
-                guard let self, self.diagnostics.sessionID == session else { return }
-                self.diagnostics.log(message)
+                guard let self else { return }
+                if let session, self.diagnostics.sessionID == session { self.diagnostics.log(message) }
+                if let traceID, self.kittyTraceID == traceID, (self.kittyTrace?.count ?? 0) < 200 {
+                    self.kittyTrace?.append(message)
+                }
             }
         }
         DispatchQueue.global(qos: .utility).async {
@@ -457,7 +467,53 @@ final class EventTap {
         return event
     }
 
+    func startKittyTrace(completion: @escaping (String) -> Void) {
+        guard kittyTrace == nil else { return }
+        kittyTrace = ["MACCER KITTY INPUT TRACE / 1",
+                      "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "?")",
+                      "Accessibility: \(AXIsProcessTrusted()) Input Monitoring: \(CGPreflightListenEventAccess()) Event tap: \(isRunning)",
+                      "Only designated test keys in Kitty, Option+T in other apps, and action exit codes are recorded. No characters, clipboard, command bodies or terminal output."]
+        kittyTraceStatus = nil
+        kittyTraceID = UUID()
+        kittyTraceDeadline = ProcessInfo.processInfo.systemUptime + 25
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
+            guard let self, self.kittyTrace != nil else { timer.invalidate(); return }
+            let kitty = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "net.kovidgoyal.kitty"
+            let status = "Kitty foreground=\(kitty) secureInput=\(IsSecureEventInputEnabled()) tap=\(self.isRunning) enabled=\(self.enabled)"
+            if status != self.kittyTraceStatus {
+                self.kittyTraceStatus = status
+                self.kittyTrace?.append(status)
+            }
+            if ProcessInfo.processInfo.systemUptime >= self.kittyTraceDeadline {
+                timer.invalidate()
+                let lines = self.kittyTrace ?? []
+                self.kittyTrace = nil
+                self.kittyTraceID = nil
+                self.kittyTraceTimer = nil
+                completion(lines.joined(separator: "\n") + "\n")
+            }
+        }
+        kittyTraceTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     private func handle(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
+        if kittyTrace != nil, type == .keyDown || type == .keyUp || type == .flagsChanged {
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            let inKitty = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "net.kovidgoyal.kitty"
+            let optionT = code == 17 && event.flags.contains(.maskAlternate)
+            if optionT || (inKitty && [Int64(2), 8, 6, 9, 17, 51, 117, 54, 55, 56, 58, 59, 60, 61, 62, 63].contains(code)) {
+                let before = eventDescription(type, event)
+                let source = event.getIntegerValueField(.eventSourceUnixProcessID)
+                let markerValue = event.getIntegerValueField(.eventSourceUserData)
+                let candidate = input(type, event).flatMap { match($0.0, app: NSWorkspace.shared.frontmostApplication)?.title } ?? "none"
+                let result = process(type, event, proxy: proxy)
+                if (kittyTrace?.count ?? 0) < 200 {
+                    kittyTrace?.append("input \(before) sourcePID=\(source) marker=\(markerValue) enabled=\(enabled) candidate=\(candidate) -> \(result.map { eventDescription($0.type, $0) } ?? "suppressed or generated downstream")")
+                }
+                return result
+            }
+        }
         if let probeToken, event.getIntegerValueField(.eventSourceUserData) == probeToken,
            type == .keyUp, event.getIntegerValueField(.keyboardEventKeycode) == 90 {
             probeReceived = true
@@ -752,6 +808,7 @@ extension EventTap {
         lines.append("Other visible remappers: \(otherRemappers.isEmpty ? "none detected (background helpers may remain)" : otherRemappers.joined(separator: ", "))")
         lines.append("Kitty application installed: \(NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.kovidgoyal.kitty") != nil)")
         lines.append("Kitty CLI at standard app path: \(FileManager.default.isExecutableFile(atPath: "/Applications/kitty.app/Contents/MacOS/kitten"))")
+        lines.append("Secure keyboard input currently enabled: \(IsSecureEventInputEnabled()) (check during Kitty foreground testing)")
         lines.append("")
         let (controlsOK, controlReport) = selfTestControls()
         lines.append("--- Harness validation ---")
@@ -800,6 +857,16 @@ extension EventTap {
             let result = simulate(stroke, context: kitty, rules: rules, preparedIndex: self.index)
             let expected = [testStrokeDescription(stroke, down: true), testStrokeDescription(stroke, down: false)]
             record(result.strokes == expected && result.effects.isEmpty && result.clean, name, "expected unchanged; actual=\(result.strokes.joined(separator: ", ")); effects=\(result.effects.joined(separator: ","))")
+        }
+        for (name, code) in [("Kitty Ctrl+Shift+C", UInt16(8)), ("Kitty Ctrl+Shift+V", UInt16(9))] {
+            let input = Stroke(code: code, modifiers: Modifiers.control | Modifiers.shift)
+            let result = simulate(input, context: kitty, rules: rules, preparedIndex: self.index)
+            let command = Stroke(code: code, modifiers: Modifiers.command)
+            let valid = [input, command].contains { expected in
+                result.strokes == [testStrokeDescription(expected, down: true), testStrokeDescription(expected, down: false)]
+            }
+            record(valid && result.effects.isEmpty && result.clean && result.modifierBalance, name,
+                   "native or Cmd equivalent; actual=\(result.strokes.joined(separator: ", "))")
         }
         let finderText = SelfTestContext(bundle: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app", values: ["accessibility.focused_ui_element.role_string": "AXTextField"])
         for (name, code, flags) in [("Finder text-field Backspace", UInt16(51), UInt64(0)), ("Finder text-field Shift+Backspace", 51, Modifiers.shift)] {

@@ -84,3 +84,27 @@ The bundle identifier remains com.websterwh.maccer. Ad-hoc builds can lose TCC a
 Disable overlapping remappers and use Diagnostics → Run automatic self-test. A tagged F20 key release checks whether the live session callback receives posted events (no key-down is sent). Each enabled rule is then exercised in an isolated copy of the real event engine, using a synthesized matching app/focus/variable context. It captures keyboard and mouse output and records shell/app actions without executing them. It checks output, held-state cleanup, modifier restoration, actual rule priority in that context, paused input and terminal/Finder regressions. Save the preview as Maccer-self-test.txt. Disabled rules and contexts that cannot be synthesized are explicitly skipped. This does not verify physical HID input, actual application behavior or shell commands; there is no upload or configuration change. The temporary test implementation can be removed after troubleshooting.
 
 The automatic self-test now checks known positive and negative controls before evaluating installed rules. If the harness cannot actually transform a known shortcut or capture a dry-run shell action, it reports an invalid test instead of misclassifying every installed rule. CI runs the same isolated controls against the compiled macOS binary; no live event posting or permission prompts are needed for those controls.
+
+### Free local signing (optional, personal Macs)
+
+Developer ID signing is preferred for public distribution. For a personal Mac, v0.4.4+ can preserve a dedicated local code-signing identity across automatic updates. This is not notarization and does not bypass macOS permission controls. It may avoid repeated consent requests, but verify on your own macOS version.
+
+1. Update to v0.4.4 or newer first. Quit Maccer from its menu bar.
+2. Open Keychain Access, select the login keychain, then Keychain Access → Certificate Assistant → Create a Certificate.
+3. Name it exactly **Maccer Local Signing**, select **Self Signed Root** as identity type and **Code Signing** as certificate type. Choose a suitable validity period. Keep the key in your login keychain; do not share or upload it. If signing reports an untrusted certificate, review its Code Signing trust setting in Keychain Access; don't enable unrelated trust policies.
+4. In Terminal, run:
+   ```sh
+   codesign --force --sign "Maccer Local Signing" --timestamp=none /Applications/Maccer.app
+   codesign --verify --strict /Applications/Maccer.app
+   codesign -d -r- /Applications/Maccer.app
+   ```
+   Allow the system codesign tool to use your dedicated private key if asked.
+5. Open Maccer from Applications and grant Accessibility/Input Monitoring again if needed. This is the one-time change of signing identity.
+
+Future updater installations of verified ad-hoc GitHub releases use the installed certificate's exact fingerprint, and verify that the old and replacement designated requirements match mutually before replacing the app. If signing fails or the certificate is unavailable, the existing app stays installed. Keychain may ask for access to the signing key. Do not delete the certificate, and do not replace it with a new certificate with the same name: the identity is the key/certificate, not its label. If an official Developer ID release becomes available, migrate manually rather than stripping the publisher signature. A manually downloaded ad-hoc ZIP must be re-signed before replacing a locally signed install.
+
+This feature is opt-in by signing the installed copy. It never edits TCC, creates signing keys, changes trust settings, or exports credentials.
+
+### Kitty troubleshooting
+
+The temporary Diagnostics → Trace Kitty shortcuts command samples secure keyboard input and records only designated shortcut key codes while Kitty is frontmost, including modifier sides, input keyboard type, candidate rule and result. If secure keyboard input is enabled, the system can suppress global event taps. The test does not disable it. Kitty's default Ctrl+Shift+C/V are native copy/paste, and the installed Windows-style rules may also map these to Cmd+C/V. The automatic simulation checks both valid outputs, but real terminal input still requires a live trace.

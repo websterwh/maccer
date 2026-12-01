@@ -95,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         diagnosticMenu.addItem(.separator())
         add("Run automatic self-test…", #selector(runSelfTest), to: diagnosticMenu)
+        add("Trace Kitty shortcuts…", #selector(traceKitty), to: diagnosticMenu)
         diagnosticItem.submenu = diagnosticMenu
         menu.addItem(diagnosticItem)
         let updatesItem = NSMenuItem(title: "Updates", action: nil, keyEquivalent: "")
@@ -124,6 +125,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         tap.stop()
         if instanceLock >= 0 { close(instanceLock); instanceLock = -1 }
+    }
+
+    @objc private func traceKitty() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Trace Kitty shortcuts for 25 seconds?"
+            alert.informativeText = "Switch to a disposable Kitty session and try the failing shortcuts. Ctrl+D may close the session, and Ctrl+C interrupts a running command. Avoid typing passwords or private text. Only selected key codes and flags in Kitty, and secure keyboard input status, are recorded."
+            alert.addButton(withTitle: "Start trace")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            self.tap.startKittyTrace { report in
+                NSApp.activate(ignoringOtherApps: true)
+                Diagnostics.previewAndSave(report: report, title: "Kitty shortcut trace", filename: "Maccer-kitty-trace.txt")
+            }
+        }
     }
 
     @objc private func runSelfTest() {

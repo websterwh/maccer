@@ -68,7 +68,11 @@ final class ReleaseUpdater {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Maccer \(release.tag_name) is available"
-        alert.informativeText = "Download the GitHub release, verify its checksum and code signature, then install and restart Maccer? Your remapping configuration stays in Application Support."
+        let local = (try? LocalSigning.fingerprint(Bundle.main.bundleURL)) != nil
+        let signingNote = local
+            ? "\n\nThis copy uses your Maccer Local Signing certificate. The updater will re-sign the verified download with that exact local identity before installing it. Keychain may request approval."
+            : "\n\nAd-hoc signed builds may require renewed macOS privacy permission after an update."
+        alert.informativeText = "Download the GitHub release, verify its checksum and code signature, then install and restart Maccer? Your remapping configuration stays in Application Support." + signingNote
         alert.addButton(withTitle: "Download and install")
         alert.addButton(withTitle: "Later")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -154,7 +158,21 @@ final class ReleaseUpdater {
                     throw RuleError.invalid("Could not identify the installed app signature.")
                 }
                 let team = String(line.dropFirst("TeamIdentifier=".count))
-                if team != "not set" {
+                if team == "not set", let fingerprint = try LocalSigning.fingerprint(installed) {
+                    // Do not overwrite a publisher-signed release with a local
+                    // signature. Switching to Developer ID requires a manual
+                    // migration with explicit approval.
+                    let releaseInfo = try Self.run("/usr/bin/codesign", ["-dv", "--verbose=4", app.path])
+                    guard let description = String(data: releaseInfo, encoding: .utf8),
+                          description.split(separator: "\n").contains("Signature=adhoc") else {
+                        throw RuleError.invalid("This release is no longer ad-hoc signed. Install the publisher-signed release manually to migrate signing identities.")
+                    }
+                    // Only after the official release URL, checksum, bundle
+                    // version, identifier and signature have been checked.
+                    _ = try Self.run("/usr/bin/codesign", ["--force", "--sign", fingerprint, "--timestamp=none", app.path])
+                    _ = try Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+                    try LocalSigning.verifyContinuity(previous: installed, replacement: app, fingerprint: fingerprint)
+                } else if team != "not set" {
                     guard team.count == 10, team.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) }) else {
                         throw RuleError.invalid("Unexpected signing team.")
                     }
@@ -217,7 +235,8 @@ final class ReleaseUpdater {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw RuleError.invalid("\(URL(fileURLWithPath: executable).lastPathComponent) failed (exit \(process.terminationStatus)).")
+            let detail = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw RuleError.invalid("\(URL(fileURLWithPath: executable).lastPathComponent) failed (exit \(process.terminationStatus))." + (detail.isEmpty ? "" : "\n" + String(detail.suffix(1500))))
         }
         return data
     }
