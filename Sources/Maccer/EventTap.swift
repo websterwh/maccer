@@ -7,7 +7,22 @@ import MaccerCore
 /// private marker so the remapper never applies its own rules recursively.
 final class EventTap {
     let diagnostics = Diagnostics()
-    var enabled = true
+    var enabled = true {
+        didSet {
+            guard oldValue != enabled else { return }
+            diagnostics.log("engine enabled=\(enabled)")
+            if !enabled {
+                // Forward a deferred physical modifier before disabling its rule.
+                for candidate in taps.values {
+                    if let pending = candidate.pending { emit(pending, proxy: nil) }
+                }
+                taps.removeAll()
+                remapper.reset()
+                variables.removeAll()
+                // Complete already remapped key-up events only; no new rules run.
+            }
+        }
+    }
     var scope = ApplicationScope(systemWide: false, identifiers: [])
     var rules: [RemapRule] = [] {
         didSet {
@@ -97,20 +112,27 @@ final class EventTap {
     }
 
     func stop() {
-        resetState()
         if let port {
             CGEvent.tapEnable(tap: port, enable: false)
             CFMachPortInvalidate(port)
         }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         source = nil; port = nil
+        resetState()
     }
 
     private func resetState() {
+        // Release only output keys/buttons still held, and restore real flags.
+        let physicalFlags = CGEventSource.flagsState(.hidSystemState).rawValue
         for item in held.values {
-            if let s = item.output, let original = CGEvent(source: nil) {
-                makeEvent(s, phase: .up, original: original)?.post(tap: .cgSessionEventTap)
+            if let s = item.output, let original = CGEvent(source: syntheticSource),
+               let release = makeEvent(s, phase: .up, original: original) {
+                if s.kind == "key" { release.flags = CGEventFlags(rawValue: physicalFlags) }
+                emit(release, proxy: nil)
             }
+        }
+        for candidate in taps.values {
+            if let pending = candidate.pending { emit(pending, proxy: nil) }
         }
         held.removeAll()
         taps.removeAll()
@@ -153,7 +175,15 @@ final class EventTap {
             AXUIElementSetMessagingTimeout(element, 0.05)
             var role: CFTypeRef?
             guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else { return "0" }
-            return role as? String ?? "0"
+            let roleName = role as? String ?? "0"
+            // Some editable controls report AXComboBox, or a non-text role
+            // with a writable selected-text attribute. Fail closed for file actions.
+            var settable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue {
+                return "AXTextEditable"
+            }
+            if roleName == "AXComboBox" || roleName == "AXSearchField" { return "AXTextEditable" }
+            return roleName
         case "system.use_fkeys_as_standard_function_keys":
             return (UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.keyboard.fnState"] as? Bool ?? false) ? "1" : "0"
         default: return variables[name] ?? "0"
@@ -241,11 +271,19 @@ final class EventTap {
     /// Restore incoming flags immediately, even when the physical key is held.
     private func deliver(_ output: Stroke, input: Stroke, phase: Phase, event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
         let originalFlags = event.flags.rawValue
-        guard let replacement = replacement(output, input: input, phase: phase, event: event) else { return nil }
+        // Build keyboard replacements from our private event source; don't
+        // repost a mutated hardware event with the original Unicode payload.
+        let mapped: CGEvent?
+        if output.kind == "key" && input.kind == "key" && (output.code != input.code || output.modifiers != input.modifiers || (output.sides ?? 0) != (input.sides ?? 0)) {
+            mapped = makeEvent(output, phase: phase, original: event)
+        } else {
+            mapped = replacement(output, input: input, phase: phase, event: event)
+        }
+        guard let replacement = mapped else { return nil }
         guard output.kind == "key", phase != .drag, let proxy else { return replacement }
-        let target = ModifierTransition.normalized(replacement.flags.rawValue, preferring: originalFlags)
+        let target = ModifierTransition.normalized((replacement.flags.rawValue & (Modifiers.all | Modifiers.sideMask)) | (originalFlags & ~(Modifiers.all | Modifiers.sideMask)), preferring: originalFlags)
         let transitions = ModifierTransition.steps(from: originalFlags, to: target)
-        guard !transitions.isEmpty else { return replacement }
+        guard !transitions.isEmpty else { replacement.flags = CGEventFlags(rawValue: target); return replacement }
         replacement.flags = CGEventFlags(rawValue: target)
         emitModifiers(from: originalFlags, to: target, proxy: proxy)
         emit(replacement, proxy: proxy)
@@ -267,6 +305,17 @@ final class EventTap {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
+            var environment = ProcessInfo.processInfo.environment
+            let defaults = ["/opt/local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            let inherited = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
+            var seen = Set<String>()
+            environment["PATH"] = (inherited + defaults).filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: ":")
+            environment["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
+            process.environment = environment
+            process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+            // Avoid collecting command output or letting a child hold a pipe open.
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
             process.terminationHandler = { process in
                 report("action \(kind): exit=\(process.terminationStatus)")
             }
@@ -421,7 +470,7 @@ final class EventTap {
         let flags = String(event.flags.rawValue, radix: 16)
         if let (stroke, phase) = input(type, event) {
             return "\(stroke.kind) \(phase) code=\(stroke.code) flags=0x\(flags)" +
-                (stroke.kind == "key" ? " repeat=\(event.getIntegerValueField(.keyboardEventAutorepeat))" : "")
+                (stroke.kind == "key" ? " repeat=\(event.getIntegerValueField(.keyboardEventAutorepeat)) keyboardType=\(event.getIntegerValueField(.keyboardEventKeyboardType))" : "")
         }
         if type == .flagsChanged {
             return "modifier code=\(event.getIntegerValueField(.keyboardEventKeycode)) flags=0x\(flags)"
@@ -438,7 +487,7 @@ final class EventTap {
         }
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
         if type == .flagsChanged {
-            if !taps.isEmpty || (enabled && index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
+            if enabled && (!taps.isEmpty || index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
                 return handleModifier(event, app: NSWorkspace.shared.frontmostApplication, proxy: proxy)
             }
             return event
@@ -466,7 +515,10 @@ final class EventTap {
             }
             return event
         }
-        guard phase == .down, enabled else { return event }
+        guard phase == .down, enabled else {
+            if !enabled { diagnostics.log("paused: input passed through") }
+            return event
+        }
         let legacyClick = stroke.kind == "mouse" && stroke.code == 0 && stroke.modifiers & Modifiers.control != 0
         guard legacyClick || index[key] != nil else { diagnostics.log("no candidate"); return event }
         let app = NSWorkspace.shared.frontmostApplication

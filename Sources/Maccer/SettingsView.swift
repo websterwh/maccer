@@ -50,7 +50,7 @@ struct SettingsView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Remappings").font(.largeTitle.bold())
-                    Text("First matching enabled rule wins. Test shortcuts outside Settings.").foregroundStyle(.secondary)
+                    Text("First matching rule wins.").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Import JSON…") {
@@ -82,7 +82,7 @@ struct SettingsView: View {
                 Button("Select all") { selectAll() }
                     .keyboardShortcut(searchFocused ? nil : KeyboardShortcut("a", modifiers: .command))
                     .disabled(filtered.isEmpty)
-                Button("Deselect") { selection = [] }.disabled(selection.isEmpty)
+                if !selection.isEmpty { Button("Deselect") { selection = [] } }
             }
             List(selection: $selection) {
                 ForEach(visibleCategories, id: \.self) { name in
@@ -108,14 +108,16 @@ struct SettingsView: View {
             }
             .onDeleteCommand { deleteSelection() }
             HStack(spacing: 8) {
-                Text("\(selection.count) selected").font(.caption).foregroundStyle(.secondary)
+                Text(selection.isEmpty ? "Test shortcuts outside this window." : "\(selection.count) selected").font(.caption).foregroundStyle(.secondary)
                 Button { if let rule = selectedRule { store.move(rule.id, by: -1) } } label: { Image(systemName: "chevron.up") }.disabled(selectedRule == nil || !search.isEmpty).help("Increase priority")
                 Button { if let rule = selectedRule { store.move(rule.id, by: 1) } } label: { Image(systemName: "chevron.down") }.disabled(selectedRule == nil || !search.isEmpty).help("Decrease priority")
                 Button("Edit…") { editing = selectedRule }.disabled(selectedRule == nil)
                 Spacer()
-                Button("Enable selected") { store.setSelected(selection, enabled: true) }.disabled(selection.isEmpty)
-                Button("Disable selected") { store.setSelected(selection, enabled: false) }.disabled(selection.isEmpty)
-                Button("Delete selected", role: .destructive) { deleteSelection() }.disabled(selection.isEmpty)
+                if !selection.isEmpty {
+                    Button("Enable selected") { store.setSelected(selection, enabled: true) }
+                    Button("Disable selected") { store.setSelected(selection, enabled: false) }
+                    Button("Delete selected", role: .destructive) { deleteSelection() }
+                }
             }
         }.padding(20).frame(minWidth: 780, minHeight: 480)
             .onChange(of: category) { _ in selection = [] }
@@ -182,9 +184,9 @@ struct SettingsView: View {
             Spacer(minLength: 4)
             Text("\(group.filter(\.enabled).count)/\(group.count)").font(.caption).foregroundStyle(.secondary)
             Button("Enable all") { store.setCategory(name, enabled: true) }
-                .buttonStyle(.borderless).disabled(group.allSatisfy(\.enabled))
+                .buttonStyle(.borderless).controlSize(.small).disabled(group.allSatisfy(\.enabled))
             Button("Disable all") { store.setCategory(name, enabled: false) }
-                .buttonStyle(.borderless).disabled(group.allSatisfy { !$0.enabled })
+                .buttonStyle(.borderless).controlSize(.small).disabled(group.allSatisfy { !$0.enabled })
             Menu {
                 Button("Select category rules") {
                     collapsed.remove(name)

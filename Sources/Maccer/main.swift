@@ -9,6 +9,8 @@ import Darwin
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tap = EventTap()
+    private let updater = ReleaseUpdater()
+    private var instanceLock: Int32 = -1
     private let diagnosticToggle = NSMenuItem(title: "Start diagnostics…", action: #selector(toggleDiagnostics), keyEquivalent: "")
     private let diagnosticExport = NSMenuItem(title: "Review / export report…", action: #selector(exportDiagnostics), keyEquivalent: "")
     private let diagnosticClear = NSMenuItem(title: "Discard report", action: #selector(clearDiagnostics), keyEquivalent: "")
@@ -38,7 +40,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var fallbackLoginEnabled: Bool { FileManager.default.fileExists(atPath: loginAgent.path) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: ["enabled": true, "systemWide": false])
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Maccer")
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            instanceLock = open(directory.appendingPathComponent("instance.lock").path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard instanceLock >= 0, flock(instanceLock, LOCK_EX | LOCK_NB) == 0 else {
+                NSApplication.shared.terminate(nil); return
+            }
+        } catch { NSApplication.shared.terminate(nil); return }
+        defaults.register(defaults: ["enabled": true, "systemWide": false, "automaticUpdateChecks": true])
         tap.enabled = defaults.bool(forKey: "enabled")
         tap.rules = ruleStore.rules
         ruleStore.onChange = { [weak self] rules in self?.tap.rules = rules; self?.refreshMenu() }
@@ -84,6 +94,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         diagnosticItem.submenu = diagnosticMenu
         menu.addItem(diagnosticItem)
+        let updatesItem = NSMenuItem(title: "Updates", action: nil, keyEquivalent: "")
+        let updatesMenu = NSMenu(title: "Updates")
+        updatesMenu.autoenablesItems = false
+        add("Check for updates…", #selector(checkUpdates), to: updatesMenu)
+        let auto = NSMenuItem(title: "Automatically check for updates", action: #selector(toggleUpdates(_:)), keyEquivalent: "")
+        auto.target = self
+        auto.state = defaults.bool(forKey: "automaticUpdateChecks") ? .on : .off
+        updatesMenu.addItem(auto)
+        updatesItem.submenu = updatesMenu
+        menu.addItem(updatesItem)
+        updater.configure(automatic: defaults.bool(forKey: "automaticUpdateChecks"))
         tap.diagnostics.onChange = { [weak self] in self?.refreshMenu() }
         menu.addItem(.separator())
         add("Quit Maccer", #selector(quit), to: menu, key: "q")
@@ -99,6 +120,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionRetry?.invalidate()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         tap.stop()
+        if instanceLock >= 0 { close(instanceLock); instanceLock = -1 }
+    }
+
+    @objc private func checkUpdates() { updater.check(manual: true) }
+    @objc private func toggleUpdates(_ sender: NSMenuItem) {
+        let value = !defaults.bool(forKey: "automaticUpdateChecks")
+        defaults.set(value, forKey: "automaticUpdateChecks")
+        sender.state = value ? .on : .off
+        updater.configure(automatic: value)
     }
 
     private func add(_ title: String, _ action: Selector, to menu: NSMenu, key: String = "") {
@@ -158,7 +188,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 status.title = "Remapping active"
             }
         }
-        enabled.state = tap.enabled ? .on : .off
+        enabled.title = tap.enabled ? "Pause remapping" : "Resume remapping"
+        enabled.state = .off
         scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
         rebuildScopeMenu()
         permission.isHidden = ax
@@ -383,6 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 570), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
                 window.title = "Maccer Settings"
                 window.contentViewController = NSHostingController(rootView: SettingsView(store: self.ruleStore))
+                window.subtitle = "Closing this window keeps Maccer running in the menu bar"
                 window.isReleasedWhenClosed = false
                 window.center()
                 self.settingsWindow = window
@@ -462,7 +494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.runModal()
     }
 
-    @objc private func quit() { NSApplication.shared.terminate(nil) }
+    @objc private func quit() { tap.enabled = false; tap.stop(); NSApplication.shared.terminate(nil) }
 }
 
 let app = NSApplication.shared
