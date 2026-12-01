@@ -705,14 +705,25 @@ extension EventTap {
         let shell = RemapRule(title: "Dry-run control", input: input, actions: [Action(kind: "shell", value: "/usr/bin/false")])
         let dry = simulate(input, context: context, rules: [shell])
         let dryOK = dry.matched == shell.id && dry.effects == ["shell"] && dry.strokes.isEmpty && dry.clean
+        let fnInput = Stroke(code: 2, modifiers: Modifiers.command)
+        let fnOutput = Stroke(code: 103, modifiers: Modifiers.fn)
+        let fnRule = RemapRule(title: "Fn restoration control", input: fnInput, actions: [Action(stroke: fnOutput)])
+        let fnResult = simulate(fnInput, context: context, rules: [fnRule])
+        let fnOK = fnResult.matched == fnRule.id && fnResult.strokes == [testStrokeDescription(fnOutput, down: true), testStrokeDescription(fnOutput, down: false)] && fnResult.clean && fnResult.modifierBalance
+        let fnControlOutput = Stroke(code: 123, modifiers: Modifiers.fn | Modifiers.control)
+        let fnControlRule = RemapRule(title: "Fn+Control restoration control", input: fnInput, actions: [Action(stroke: fnControlOutput)])
+        let fnControlResult = simulate(fnInput, context: context, rules: [fnControlRule])
+        let fnControlOK = fnControlResult.matched == fnControlRule.id && fnControlResult.strokes == [testStrokeDescription(fnControlOutput, down: true), testStrokeDescription(fnControlOutput, down: false)] && fnControlResult.clean && fnControlResult.modifierBalance
         let report = [
+            "\(fnOK ? "PASS" : "FAIL") Fn modifier restoration",
+            "\(fnControlOK ? "PASS" : "FAIL") Fn+Control modifier restoration",
             "\(positive ? "PASS" : "FAIL") positive control Ctrl+C -> Cmd+C: \(result.strokes.joined(separator: ", "))",
             "\(negative ? "PASS" : "FAIL") paused negative control: \(paused.strokes.joined(separator: ", "))",
             "\(clickOK ? "PASS" : "FAIL") positive control legacy Ctrl-click: \(click.strokes.joined(separator: ", "))",
             "\(dryOK ? "PASS" : "FAIL") dry-run action capture: \(dry.effects.joined(separator: ", "))",
             "Trace: " + (result.trace + click.trace + dry.trace).joined(separator: " | ")
         ].joined(separator: "\n")
-        return (positive && negative && clickOK && dryOK, report)
+        return (positive && negative && clickOK && dryOK && fnOK && fnControlOK, report)
     }
 
     func selfTestReport(liveProbe: String) -> String {

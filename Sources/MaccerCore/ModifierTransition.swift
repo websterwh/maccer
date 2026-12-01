@@ -13,7 +13,6 @@ public enum ModifierTransition {
         (58, Modifiers.option, 32), (61, Modifiers.option, 64),
         (55, Modifiers.command, 8), (54, Modifiers.command, 16)
     ]
-    private static let generic = Modifiers.control | Modifiers.shift | Modifiers.option | Modifiers.command
 
     /// A generic modifier with no specified side uses its currently held side,
     /// or the left key when neither side is held.
@@ -41,7 +40,17 @@ public enum ModifierTransition {
             result.append(Step(code: key.0, flags: current))
         }
         for key in keys where current & key.2 != 0 && desired & key.2 == 0 { change(key, down: false) }
+        // Fn has no left/right device bit. Unlike Caps Lock, it is a
+        // momentary modifier, so transition its generic flag explicitly.
+        if current & Modifiers.fn != 0 && desired & Modifiers.fn == 0 {
+            current &= ~Modifiers.fn
+            result.append(Step(code: 63, flags: current))
+        }
         for key in keys where current & key.2 == 0 && desired & key.2 != 0 { change(key, down: true) }
+        if current & Modifiers.fn == 0 && desired & Modifiers.fn != 0 {
+            current |= Modifiers.fn
+            result.append(Step(code: 63, flags: current))
+        }
         return result
     }
 }
