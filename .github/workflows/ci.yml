@@ -20,8 +20,44 @@ jobs:
       - uses: actions/checkout@v4
       - name: Unit tests
         run: swift test
+      - name: Configure optional Developer ID signing
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          CERTIFICATE: ${{ secrets.MACCER_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACCER_CERTIFICATE_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACCER_SIGN_IDENTITY }}
+        run: |
+          if [[ -z "$CERTIFICATE" && -z "$SIGN_IDENTITY" ]]; then
+            echo "No Developer ID configured; building ad-hoc signed app."
+            exit 0
+          fi
+          [[ -n "$CERTIFICATE" && -n "$SIGN_IDENTITY" ]]
+          keychain="$RUNNER_TEMP/maccer-signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          printf '%s' "$CERTIFICATE" | base64 -D > "$RUNNER_TEMP/maccer.p12"
+          security import "$RUNNER_TEMP/maccer.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/maccer.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          echo "MACCER_SIGN_IDENTITY=$SIGN_IDENTITY" >> "$GITHUB_ENV"
       - name: Build universal app
         run: ./scripts/build-app.sh
+      - name: Optional notarization
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          APPLE_ID: ${{ secrets.MACCER_APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.MACCER_APPLE_TEAM_ID }}
+          APPLE_PASSWORD: ${{ secrets.MACCER_APPLE_APP_PASSWORD }}
+        run: |
+          if [[ -z "$APPLE_ID" && -z "$APPLE_TEAM_ID" && -z "$APPLE_PASSWORD" ]]; then exit 0; fi
+          [[ -n "${MACCER_SIGN_IDENTITY:-}" && -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_PASSWORD" ]]
+          xcrun notarytool submit dist/Maccer.zip --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_PASSWORD" --wait
+          xcrun stapler staple dist/Maccer.app
+          rm dist/Maccer.zip
+          ditto -c -k --sequesterRsrc --keepParent dist/Maccer.app dist/Maccer.zip
       - name: Verify architectures
         run: lipo dist/Maccer.app/Contents/MacOS/Maccer -verify_arch arm64 x86_64
       - uses: actions/upload-artifact@v4
@@ -29,3 +65,42 @@ jobs:
           name: Maccer-macOS-universal
           path: dist/Maccer.zip
           if-no-files-found: error
+
+      - name: Release checksum
+        run: cd dist && shasum -a 256 Maccer.zip > Maccer.zip.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Maccer-release-checksum
+          path: dist/Maccer.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Maccer-macOS-universal
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: Maccer-release-checksum
+          path: dist
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import plistlib; print(plistlib.load(open("Resources/Info.plist","rb"))["CFBundleShortVersionString"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag already published; leaving it unchanged."
+            exit 0
+          fi
+          (cd dist && sha256sum -c Maccer.zip.sha256)
+          gh release create "$tag" dist/Maccer.zip dist/Maccer.zip.sha256 --target "$GITHUB_SHA" --title "Maccer $version" --generate-notes

@@ -68,3 +68,13 @@ Disable overlapping Karabiner complex modifications (quitting its settings windo
 ### Pause, quit, and keyboard testing
 
 Pause remapping prevents new remaps while finishing any previously mapped key release. Closing Settings leaves the menu-bar app running; Quit Maccer terminates it and releases the event tap. A per-user instance lock prevents duplicate copies of this version from processing the same input. Maccer cannot change shortcuts already transformed by the keyboard, macOS modifier settings or another remapper. Diagnostic output includes the delivered keyboard type and explicit paused passthrough. Shell actions use the user's home directory and include common MacPorts/Homebrew binary directories in PATH; stdout and stderr are discarded to protect privacy. Finder's editable controls are excluded more conservatively.
+
+## Releases and updates
+
+Stable releases are automatically published to GitHub Releases after a successful main-branch build, with a universal ZIP and SHA-256 checksum. Increment the bundle version before publishing a new release. Existing tags/releases are not overwritten.
+
+Menu bar → Updates → Check for updates uses GitHub's public release API directly. Optional automatic checks run after startup and daily; installation requires approval. No GitHub token, gh CLI, or account is required. Downloads are checksum-verified, the app bundle identifier/version and code signature are checked, and Developer ID installs require an update signed by the same Apple team. The installer replaces the installed app after Maccer exits, preserves Application Support, and restores the previous bundle if replacement or Launch Services opening fails. Install in a writable Applications folder. Ad-hoc builds are not independently publisher-signed; the updater trusts the official HTTPS repository release and its checksum.
+
+### Persistent macOS permissions
+
+The bundle identifier remains com.websterwh.maccer. Ad-hoc builds can lose TCC authorization whenever the executable changes. For a stable publisher identity, configure GitHub Actions secrets MACCER_CERTIFICATE_P12 (base64-encoded Developer ID Application certificate and private key), MACCER_CERTIFICATE_PASSWORD and MACCER_SIGN_IDENTITY. Optional notarization uses MACCER_APPLE_ID, MACCER_APPLE_TEAM_ID and MACCER_APPLE_APP_PASSWORD. Do not commit credentials. The first switch from an ad-hoc to Developer ID build can require reauthorization; consistent subsequent signing should normally preserve permission, subject to macOS. Until credentials are configured, releases are ad-hoc signed and not notarized.
