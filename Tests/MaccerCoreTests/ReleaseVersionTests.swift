@@ -13,3 +13,23 @@ final class ReleaseVersionTests: XCTestCase {
         }
     }
 }
+
+
+extension ReleaseVersionTests {
+    func testPublicReleaseRedirectValidation() {
+        let repository = "websterwh/maccer"
+        let base = "https://github.com/\(repository)/releases/tag/"
+        XCTAssertEqual(ReleaseVersion.githubReleaseTag(URL(string: base + "v0.4.5")!, repository: repository), "v0.4.5")
+        for url in [
+            base + "v0.4.5-beta",
+            base + "v0.4.5/extra",
+            base + "v0.4.5?unexpected=1",
+            "https://example.com/\(repository)/releases/tag/v0.4.5",
+            "https://github.com/other/maccer/releases/tag/v0.4.5",
+            "http://github.com/\(repository)/releases/tag/v0.4.5",
+            "https://github.com/\(repository)/releases/latest"
+        ] {
+            XCTAssertNil(ReleaseVersion.githubReleaseTag(URL(string: url)!, repository: repository), url)
+        }
+    }
+}

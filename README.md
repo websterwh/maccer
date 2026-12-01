@@ -108,3 +108,5 @@ This feature is opt-in by signing the installed copy. It never edits TCC, create
 ### Kitty troubleshooting
 
 The temporary Diagnostics → Trace Kitty shortcuts command samples secure keyboard input and records only designated shortcut key codes while Kitty is frontmost, including modifier sides, input keyboard type, candidate rule and result. If secure keyboard input is enabled, the system can suppress global event taps. The test does not disable it. Kitty's default Ctrl+Shift+C/V are native copy/paste, and the installed Windows-style rules may also map these to Cmd+C/V. The automatic simulation checks both valid outputs, but real terminal input still requires a live trace.
+
+Update checks bypass local HTTP caches. If the public REST API fails, Maccer resolves the official GitHub latest-release page to a validated stable tag instead. Checksum, ZIP, signature and local signing continuity checks still apply. Errors identify the request stage and HTTP status; the fallback does not bypass release validation.
