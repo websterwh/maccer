@@ -57,12 +57,6 @@ struct SettingsView: View {
                     store.importFiles()
                 }.fixedSize().disabled(store.importing)
                     .help("Choose JSON files and add their categories")
-                Button("Replace rules…") {
-                    store.importFiles(replace: true) {
-                        category = nil; selection = []; collapsed = []
-                    }
-                }.fixedSize().disabled(store.importing || store.rules.isEmpty)
-                    .help("Import JSON files instead of the current rules")
                 Button("Export…") { store.exportFiles() }
                 Button {
                     var rule = RemapRule(title: "New remapping", input: Stroke(code: 8, modifiers: Modifiers.control), actions: [Action(stroke: Stroke(code: 8, modifiers: Modifiers.command))])
