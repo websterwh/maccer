@@ -425,7 +425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !CGPreflightListenEventAccess() {
             // A previously denied or stale authorization may not prompt again.
             // Explain the actual result rather than silently opening Settings.
-            DispatchQueue.main.async { [weak self] in self?.showPermissionHelp(preferInput: true) }
+            DispatchQueue.main.async { [weak self] in self?.presentPermissionStatus(preferInput: true) }
         }
     }
 
@@ -446,9 +446,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkPermissions()
     }
 
-    @objc private func showPermissionHelp() { showPermissionHelp(preferInput: false) }
+    @objc private func showPermissionHelp() { presentPermissionStatus(preferInput: false) }
 
-    private func showPermissionHelp(preferInput: Bool) {
+    private func presentPermissionStatus(preferInput: Bool) {
         checkPermissions()
         NSApp.activate(ignoringOtherApps: true)
         let ax = AXIsProcessTrusted()
