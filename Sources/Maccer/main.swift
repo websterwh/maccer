@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastPermissionState = ""
     private var permissionAttempts = 0
     private let inputPermission = NSMenuItem(title: "Open Input Monitoring Settings…", action: #selector(requestInputPermission), keyEquivalent: "")
+    private let postPermission = NSMenuItem(title: "Request event posting access…", action: #selector(requestPostPermission), keyEquivalent: "")
     private let permissionHelp = NSMenuItem(title: "Permission troubleshooting…", action: #selector(showPermissionHelp), keyEquivalent: "")
     private let permission = NSMenuItem(title: "Request Accessibility Permission", action: #selector(requestPermission), keyEquivalent: "")
     private let retry = NSMenuItem(title: "Retry Event Tap", action: #selector(retryTap), keyEquivalent: "")
@@ -69,7 +70,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(permission)
         inputPermission.target = self
         permissionHelp.target = self
+        postPermission.target = self
         menu.addItem(inputPermission)
+        menu.addItem(postPermission)
         menu.addItem(permissionHelp)
         menu.addItem(retry)
         let diagnosticItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
@@ -143,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshMenu() {
         let ax = AXIsProcessTrusted()
         let listen = CGPreflightListenEventAccess()
+        let post = CGPreflightPostEventAccess()
         if !tap.isRunning {
             status.title = !ax ? "Accessibility permission required" : !listen ? "Input Monitoring permission required" : "Event tap unavailable — retry"
         } else {
@@ -158,8 +162,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
         rebuildScopeMenu()
         permission.isHidden = ax
-        inputPermission.isHidden = listen || tap.isRunning
-        permissionHelp.isHidden = tap.isRunning
+        inputPermission.isHidden = listen
+        postPermission.isHidden = post
+        permissionHelp.isHidden = tap.isRunning && listen && post
         retry.isHidden = tap.isRunning
         let nativeStatus = SMAppService.mainApp.status
         login.state = fallbackLoginEnabled || nativeStatus == .enabled ? .on : (nativeStatus == .requiresApproval ? .mixed : .off)
@@ -194,6 +199,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             #else
             arch = "x86_64"
             #endif
+            let otherRemappers = NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier).filter {
+                let id = $0.lowercased()
+                return id.contains("karabiner") || id.contains("hammerspoon") || id.contains("bettertouchtool") || id.contains("keyboardmaestro")
+            }
             let header = """
             Version: \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))
             macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)
@@ -202,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Input Monitoring: \(CGPreflightListenEventAccess())
             Event posting: \(CGPreflightPostEventAccess())
             Event tap: \(self.tap.isRunning)
+            Other visible remappers: \(otherRemappers.isEmpty ? "none detected (background helpers may still run)" : otherRemappers.joined(separator: ", "))
             Remapping enabled: \(self.tap.enabled)
             Rules: \(self.ruleStore.rules.filter(\.enabled).count) enabled / \(self.ruleStore.rules.count)
             Ctrl-click scope: \(self.tap.scope.systemWide ? "system-wide" : "selected apps (\(self.selectedApps.count))")
@@ -334,10 +344,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func requestInputPermission() {
-        guard !tap.isRunning && !CGPreflightListenEventAccess() else { checkPermissions(); return }
+        guard !CGPreflightListenEventAccess() else { checkPermissions(); return }
         _ = CGRequestListenEventAccess()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") { NSWorkspace.shared.open(url) }
         permissionAttempts = 0
+        checkPermissions()
+    }
+
+    @objc private func requestPostPermission() {
+        guard !CGPreflightPostEventAccess() else { checkPermissions(); return }
+        let granted = CGRequestPostEventAccess()
+        tap.diagnostics.log("event posting request returned \(granted)")
+        if !granted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
         checkPermissions()
     }
 

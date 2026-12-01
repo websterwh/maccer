@@ -50,7 +50,7 @@ struct SettingsView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Remappings").font(.largeTitle.bold())
-                    Text("First matching enabled rule wins.").foregroundStyle(.secondary)
+                    Text("First matching enabled rule wins. Test shortcuts outside Settings.").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Import JSON…") {

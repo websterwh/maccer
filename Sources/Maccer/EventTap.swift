@@ -25,6 +25,7 @@ final class EventTap {
     private var held: [Stroke: Held] = [:]
     private var taps: [UInt16: (rule: RemapRule, start: TimeInterval, pending: CGEvent?)] = [:]
     private let marker = Int64(0x4D4143434552)
+    private let syntheticSource = CGEventSource(stateID: .privateState)
     private struct Held {
         let output: Stroke?
         let repeats: Bool
@@ -183,7 +184,7 @@ final class EventTap {
         let event: CGEvent?
         if stroke.kind == "key" {
             guard phase != .drag else { return nil }
-            event = CGEvent(keyboardEventSource: nil, virtualKey: stroke.code, keyDown: phase == .down)
+            event = CGEvent(keyboardEventSource: syntheticSource, virtualKey: stroke.code, keyDown: phase == .down)
             event?.setIntegerValueField(.keyboardEventAutorepeat, value: original.type == .keyDown ? original.getIntegerValueField(.keyboardEventAutorepeat) : 0)
         } else {
             let kind: CGEventType
@@ -199,7 +200,7 @@ final class EventTap {
             case (_, .drag): kind = .otherMouseDragged
             }
             guard let button = CGMouseButton(rawValue: UInt32(stroke.code)) else { return nil }
-            event = CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: original.location, mouseButton: button)
+            event = CGEvent(mouseEventSource: syntheticSource, mouseType: kind, mouseCursorPosition: original.location, mouseButton: button)
         }
         event?.flags = CGEventFlags(rawValue: stroke.modifiers | (stroke.sides ?? 0))
         event?.setIntegerValueField(.eventSourceUserData, value: marker)
@@ -215,6 +216,42 @@ final class EventTap {
         }
         if phase == .drag && output.kind == "key" { return nil }
         return makeEvent(output, phase: phase, original: event)
+    }
+
+    /// Post at the callback's downstream position, so multi-action and
+    /// modifier sequences cannot be intercepted again by this tap.
+    private func emit(_ event: CGEvent, proxy: CGEventTapProxy?) {
+        event.setIntegerValueField(.eventSourceUserData, value: marker)
+        if let proxy { event.tapPostEvent(proxy) }
+        else { event.post(tap: .cgSessionEventTap) }
+    }
+
+    private func emitModifiers(from source: UInt64, to target: UInt64, proxy: CGEventTapProxy?) {
+        for step in ModifierTransition.steps(from: source, to: target) {
+            guard let event = CGEvent(keyboardEventSource: syntheticSource, virtualKey: step.code, keyDown: true) else { continue }
+            event.type = .flagsChanged
+            event.flags = CGEventFlags(rawValue: step.flags)
+            emit(event, proxy: proxy)
+            diagnostics.log("generated modifier code=\(step.code) flags=0x\(String(step.flags, radix: 16))")
+        }
+    }
+
+    /// Explicit modifier events are important for global shortcut listeners,
+    /// which may track modifier state rather than only the flags on a key.
+    /// Restore incoming flags immediately, even when the physical key is held.
+    private func deliver(_ output: Stroke, input: Stroke, phase: Phase, event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
+        let originalFlags = event.flags.rawValue
+        guard let replacement = replacement(output, input: input, phase: phase, event: event) else { return nil }
+        guard output.kind == "key", phase != .drag, let proxy else { return replacement }
+        let target = ModifierTransition.normalized(replacement.flags.rawValue, preferring: originalFlags)
+        let transitions = ModifierTransition.steps(from: originalFlags, to: target)
+        guard !transitions.isEmpty else { return replacement }
+        replacement.flags = CGEventFlags(rawValue: target)
+        emitModifiers(from: originalFlags, to: target, proxy: proxy)
+        emit(replacement, proxy: proxy)
+        diagnostics.log("generated keyboard \(phase) code=\(output.code) flags=0x\(String(target, radix: 16))")
+        emitModifiers(from: target, to: originalFlags, proxy: proxy)
+        return nil
     }
 
     private func runActionProcess(kind: String, executable: String, arguments: [String]) {
@@ -241,13 +278,24 @@ final class EventTap {
         }
     }
 
-    private func execute(_ actions: [Action], extra: UInt64, original: CGEvent) {
+    private func execute(_ actions: [Action], extra: UInt64, original: CGEvent, proxy: CGEventTapProxy? = nil) {
         for action in actions {
             diagnostics.log("action: \(action.kind)" + (action.stroke.map { " " + $0.label } ?? ""))
             if var stroke = action.stroke, action.kind == "stroke" {
                 stroke.modifiers |= extra
-                makeEvent(stroke, phase: .down, original: original)?.post(tap: .cgSessionEventTap)
-                makeEvent(stroke, phase: .up, original: original)?.post(tap: .cgSessionEventTap)
+                let source = original.flags.rawValue
+                let target = ModifierTransition.normalized(stroke.modifiers | (stroke.sides ?? 0), preferring: source)
+                guard let down = makeEvent(stroke, phase: .down, original: original),
+                      let up = makeEvent(stroke, phase: .up, original: original) else { continue }
+                if stroke.kind == "key" {
+                    emitModifiers(from: source, to: target, proxy: proxy)
+                    down.flags = CGEventFlags(rawValue: target)
+                    up.flags = CGEventFlags(rawValue: target)
+                }
+                emit(down, proxy: proxy)
+                emit(up, proxy: proxy)
+                if stroke.kind == "key" { emitModifiers(from: target, to: source, proxy: proxy) }
+                diagnostics.log("generated action \(stroke.label) via \(proxy == nil ? "session post" : "event tap")")
             } else if action.kind == "variable" {
                 variables[action.name] = action.value
             } else if action.kind == "open" {
@@ -317,6 +365,12 @@ final class EventTap {
                 let alone = enabled && ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout
                 diagnostics.log("modifier release [\(candidate.rule.title)] alone=\(alone)")
                 if alone {
+                    if let proxy {
+                        // For non-lazy taps the physical release must arrive first.
+                        if candidate.pending == nil { emit(event, proxy: proxy) }
+                        execute(candidate.rule.alone, extra: 0, original: event, proxy: proxy)
+                        return nil
+                    }
                     DispatchQueue.main.async { [weak self] in
                         self?.execute(candidate.rule.alone, extra: 0, original: event)
                     }
@@ -351,7 +405,7 @@ final class EventTap {
         let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "unknown"
         let before = eventDescription(type, event)
         let synthetic = event.getIntegerValueField(.eventSourceUserData) == marker
-        diagnostics.log("input \(before) app=\(app) synthetic=\(synthetic)")
+        diagnostics.log("input \(before) app=\(app) synthetic=\(synthetic) sourcePID=\(event.getIntegerValueField(.eventSourceUnixProcessID))")
         let began = ProcessInfo.processInfo.systemUptime
         let result = process(type, event, proxy: proxy)
         let elapsed = (ProcessInfo.processInfo.systemUptime - began) * 1000
@@ -398,7 +452,7 @@ final class EventTap {
             if phase == .up { held.removeValue(forKey: key) }
             if phase == .down && !prior.repeats { return nil }
             guard let output = prior.output else { return nil }
-            return replacement(output, input: stroke, phase: phase, event: event)
+            return deliver(output, input: stroke, phase: phase, event: event, proxy: proxy)
         }
 
         // Complete the existing click gesture even if scope changes mid-click.
@@ -417,7 +471,7 @@ final class EventTap {
         guard legacyClick || index[key] != nil else { diagnostics.log("no candidate"); return event }
         let app = NSWorkspace.shared.frontmostApplication
         // Never remap the editor itself; the shortcut recorder receives real input.
-        guard app?.bundleIdentifier != Bundle.main.bundleIdentifier else { diagnostics.log("editor bypass"); return event }
+        guard app?.bundleIdentifier != Bundle.main.bundleIdentifier else { diagnostics.log("editor bypass: test shortcuts in another application"); return event }
         if let rule = match(stroke, app: app) {
             diagnostics.log("matched [\(rule.title)] id=\(rule.id)")
             let extra = stroke.modifiers & ~rule.input.modifiers
@@ -427,10 +481,10 @@ final class EventTap {
                 let sides = (output.sides ?? 0) | ((stroke.sides ?? 0) & Modifiers.sideBits(for: extra))
                 output.sides = sides == 0 ? nil : sides
                 held[key] = Held(output: output, repeats: rule.actions[0].repeats)
-                return replacement(output, input: stroke, phase: phase, event: event)
+                return deliver(output, input: stroke, phase: phase, event: event, proxy: proxy)
             }
             held[key] = Held(output: nil, repeats: false)
-            execute(rule.actions, extra: extra, original: event)
+            execute(rule.actions, extra: extra, original: event, proxy: proxy)
             return nil
         }
 
