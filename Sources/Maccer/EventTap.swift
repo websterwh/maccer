@@ -472,14 +472,14 @@ final class EventTap {
         kittyTrace = ["MACCER KITTY INPUT TRACE / 1",
                       "Version: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "?")",
                       "Accessibility: \(AXIsProcessTrusted()) Input Monitoring: \(CGPreflightListenEventAccess()) Event tap: \(isRunning)",
-                      "Only designated test keys in Kitty, Option+T in other apps, and action exit codes are recorded. No characters, clipboard, command bodies or terminal output."]
+                      "Only designated test keys in Kitty, Option+T in other apps, and action exit codes are recorded. No characters, clipboard, command bodies or terminal output. Secure input is system-wide; this does not identify which app enabled it."]
         kittyTraceStatus = nil
         kittyTraceID = UUID()
         kittyTraceDeadline = ProcessInfo.processInfo.systemUptime + 25
         let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
             guard let self, self.kittyTrace != nil else { timer.invalidate(); return }
             let kitty = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "net.kovidgoyal.kitty"
-            let status = "Kitty foreground=\(kitty) secureInput=\(IsSecureEventInputEnabled()) tap=\(self.isRunning) enabled=\(self.enabled)"
+            let status = "Kitty foreground=\(kitty) systemWideSecureInput=\(IsSecureEventInputEnabled()) tap=\(self.isRunning) enabled=\(self.enabled)"
             if status != self.kittyTraceStatus {
                 self.kittyTraceStatus = status
                 self.kittyTrace?.append(status)

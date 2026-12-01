@@ -20,9 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionRetry: Timer?
     private var lastPermissionState = ""
     private var permissionAttempts = 0
-    private let inputPermission = NSMenuItem(title: "Open Input Monitoring Settings…", action: #selector(requestInputPermission), keyEquivalent: "")
+    private let inputPermission = NSMenuItem(title: "Grant Input Monitoring…", action: #selector(requestInputPermission), keyEquivalent: "")
     private let postPermission = NSMenuItem(title: "Request event posting access…", action: #selector(requestPostPermission), keyEquivalent: "")
-    private let permissionHelp = NSMenuItem(title: "Permission troubleshooting…", action: #selector(showPermissionHelp), keyEquivalent: "")
+    private let permissionHelp = NSMenuItem(title: "Permission status…", action: #selector(showPermissionHelp), keyEquivalent: "")
     private let permission = NSMenuItem(title: "Request Accessibility Permission", action: #selector(requestPermission), keyEquivalent: "")
     private let retry = NSMenuItem(title: "Retry Event Tap", action: #selector(retryTap), keyEquivalent: "")
     private let defaults = UserDefaults.standard
@@ -130,6 +130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func traceKitty() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.checkPermissions()
+            guard self.tap.isRunning else { self.showPermissionHelp(); return }
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "Trace Kitty shortcuts for 25 seconds?"
@@ -214,9 +216,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let listen = CGPreflightListenEventAccess()
         let post = CGPreflightPostEventAccess()
         if !tap.isRunning {
-            status.title = !ax ? "Accessibility permission required" : !listen ? "Input Monitoring permission required" : "Event tap unavailable — retry"
+            status.title = !ax ? "Accessibility permission required" : !listen ? "Input Monitoring permission required" : !post ? "Event posting permission required" : "Event tap unavailable — retry"
         } else {
-            if !tap.enabled {
+            if !post {
+                status.title = "Event posting permission required"
+            } else if !tap.enabled {
                 status.title = "Remapping paused"
             } else if !tap.scope.systemWide && selectedApps.isEmpty && !ruleStore.rules.contains(where: \.enabled) {
                 status.title = "Choose applications to enable remapping"
@@ -231,7 +235,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permission.isHidden = ax
         inputPermission.isHidden = listen
         postPermission.isHidden = post
-        permissionHelp.isHidden = tap.isRunning && listen && post
+        permissionHelp.isHidden = false
         retry.isHidden = tap.isRunning
         let nativeStatus = SMAppService.mainApp.status
         login.state = fallbackLoginEnabled || nativeStatus == .enabled ? .on : (nativeStatus == .requiresApproval ? .mixed : .off)
@@ -241,7 +245,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         diagnosticToggle.title = tap.diagnostics.active ? "Stop diagnostics" : "Start diagnostics…"
         diagnosticExport.isEnabled = tap.diagnostics.hasSession
         diagnosticClear.isEnabled = tap.diagnostics.hasSession
-        statusItem.button?.image = NSImage(systemSymbolName: tap.diagnostics.active ? "record.circle" : "cursorarrow.click", accessibilityDescription: tap.diagnostics.active ? "Maccer diagnostics recording" : "Maccer")
+        let needsAttention = !tap.isRunning || !ax || !post || !listen
+        let symbol = tap.diagnostics.active ? "record.circle" : needsAttention ? "exclamationmark.triangle" : "cursorarrow.click"
+        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tap.diagnostics.active ? "Maccer diagnostics recording" : "Maccer: " + status.title)
         statusItem.button?.image?.isTemplate = true
         statusItem.button?.toolTip = tap.diagnostics.active ? "Maccer: diagnostics recording (2 min maximum)" : "Maccer: " + status.title
     }
@@ -412,10 +418,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func requestInputPermission() {
         guard !CGPreflightListenEventAccess() else { checkPermissions(); return }
-        _ = CGRequestListenEventAccess()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") { NSWorkspace.shared.open(url) }
+        let granted = CGRequestListenEventAccess()
+        tap.diagnostics.log("Input Monitoring request returned \(granted)")
         permissionAttempts = 0
         checkPermissions()
+        if !CGPreflightListenEventAccess() {
+            // A previously denied or stale authorization may not prompt again.
+            // Explain the actual result rather than silently opening Settings.
+            DispatchQueue.main.async { [weak self] in self?.showPermissionHelp(preferInput: true) }
+        }
     }
 
     @objc private func requestPostPermission() {
@@ -435,12 +446,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkPermissions()
     }
 
-    @objc private func showPermissionHelp() {
+    @objc private func showPermissionHelp() { showPermissionHelp(preferInput: false) }
+
+    private func showPermissionHelp(preferInput: Bool) {
+        checkPermissions()
+        NSApp.activate(ignoringOtherApps: true)
+        let ax = AXIsProcessTrusted()
+        let listen = CGPreflightListenEventAccess()
+        let post = CGPreflightPostEventAccess()
+        let running = tap.isRunning
         let alert = NSAlert()
-        alert.messageText = "Maccer cannot receive input events"
-        alert.informativeText = "Accessibility and Input Monitoring must authorize this installed copy. Move Maccer.app into Applications, quit other copies, remove the old Maccer entry from Privacy & Security → Accessibility, add the current copy, and enable it. Check Input Monitoring if necessary. Quit and reopen Maccer after granting access. Development builds are ad-hoc signed and macOS may invalidate permission on updates. Maccer cannot grant itself permission."
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        alert.messageText = running && ax && listen && post ? "Maccer permissions granted" : "Maccer permission status — attention needed"
+        var detail = """
+        Accessibility: \(ax ? "Granted" : "Not granted")
+        Input Monitoring: \(listen ? "Granted" : "Not granted")
+        Event posting: \(post ? "Granted" : "Not granted")
+        Keyboard event tap: \(running ? "Running" : "Not running")
+
+        Installed copy: \(Bundle.main.bundlePath)
+        """
+        if !listen || !ax || !post || !running {
+            detail += "\n\nNo macOS prompt does not mean permission was granted. Open the appropriate Privacy & Security pane, verify the entry for this installed copy, and enable it. If an old entry is enabled but access remains denied, remove just that entry and add the installed app again. Quit and reopen Maccer afterward. Maccer cannot authorize itself."
+        }
+        alert.informativeText = detail
+        let inputFirst = preferInput || (ax && !listen)
+        alert.addButton(withTitle: inputFirst ? "Input Monitoring Settings" : "Accessibility Settings")
+        alert.addButton(withTitle: inputFirst ? "Accessibility Settings" : "Input Monitoring Settings")
+        alert.addButton(withTitle: "Close")
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn || response == .alertSecondButtonReturn {
+            let input = response == .alertFirstButtonReturn ? inputFirst : !inputFirst
+            let pane = input ? "Privacy_ListenEvent" : "Privacy_Accessibility"
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 
     @objc private func showSettings() {
