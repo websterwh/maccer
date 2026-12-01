@@ -58,3 +58,5 @@ If the permission entry is visible despite an enabled switch in System Settings,
 Category order can be changed through each category's menu; individual up/down buttons move rules within the selected category. Global priority numbers show the actual evaluation order. The app also inspects its installed event mask when possible to avoid declaring a mouse-only tap ready for keyboard remapping.
 
 Standalone JSON imports now explicitly form one category per file (using its title/description, or the filename for legacy arrays). Multi-category Maccer backups preserve their categories. Files are imported in natural filename order; select Replace all rules to remove an earlier flat import. The rule list supports standard macOS multi-selection (Command-click, Shift-click), Select all / Deselect, and bulk enable, disable and delete. Category headers expose enable/disable directly and the category menu offers deletion.
+
+The Import JSON button now opens a file picker directly. Replace rules is a separate button and asks for confirmation before replacing your configuration. Cancelling either picker leaves existing rules intact.

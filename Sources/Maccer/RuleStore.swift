@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 final class RuleStore: ObservableObject {
     @Published private(set) var rules: [RemapRule] = []
     @Published var message: String?
+    @Published private(set) var importing = false
     var onChange: (([RemapRule]) -> Void)?
     private let file = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Maccer", isDirectory: true).appendingPathComponent("rules.json")
@@ -20,7 +21,8 @@ final class RuleStore: ObservableObject {
             } catch { message = "Could not load rules: \(error.localizedDescription)" }
         }
     }
-    private func commit(_ next: [RemapRule]) {
+    @discardableResult
+    private func commit(_ next: [RemapRule]) -> Bool {
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let encoder = JSONEncoder()
@@ -28,7 +30,11 @@ final class RuleStore: ObservableObject {
             try encoder.encode(RuleDocument(rules: next)).write(to: file, options: .atomic)
             rules = next
             onChange?(next)
-        } catch { message = "Could not save rules: \(error.localizedDescription)" }
+            return true
+        } catch {
+            message = "Could not save rules: \(error.localizedDescription)"
+            return false
+        }
     }
     func upsert(_ rule: RemapRule) {
         var next = rules
@@ -118,23 +124,53 @@ final class RuleStore: ObservableObject {
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn
     }
-    func importFiles(replace: Bool = false) {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
-        panel.allowsMultipleSelection = true
-        guard panel.runModal() == .OK else { return }
+    func importFiles(replace: Bool = false, onSuccess: @escaping () -> Void = {}) {
+        guard !importing else { return }
+        importing = true
+        // Open after the button action returns, and attach to the settings
+        // window so the picker cannot disappear behind an accessory app.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            let panel = NSOpenPanel()
+            panel.title = replace ? "Replace Maccer rules" : "Import Maccer rules"
+            panel.prompt = replace ? "Select files" : "Import"
+            panel.message = "Choose one or more Maccer or Karabiner JSON files."
+            panel.allowedContentTypes = [.json]
+            panel.allowsMultipleSelection = true
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+                let urls = response == .OK ? panel.urls : []
+                // Allow the sheet to close before showing confirmation/results.
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    defer { self.importing = false }
+                    guard !urls.isEmpty else { return }
+                    if self.importURLs(urls, replace: replace) { onSuccess() }
+                }
+            }
+            if let window = NSApp.keyWindow, window.isVisible, window.attachedSheet == nil {
+                panel.beginSheetModal(for: window, completionHandler: completion)
+            } else {
+                panel.begin(completionHandler: completion)
+            }
+        }
+    }
+
+    private func importURLs(_ urls: [URL], replace: Bool) -> Bool {
         if replace && !rules.isEmpty {
             let confirm = NSAlert()
             confirm.messageText = "Replace all existing rules?"
             confirm.informativeText = "This replaces your current configuration with the selected files. The imported rules start disabled. Export your current configuration first if you need a backup."
             confirm.addButton(withTitle: "Replace")
             confirm.addButton(withTitle: "Cancel")
-            guard confirm.runModal() == .alertFirstButtonReturn else { return }
+            guard confirm.runModal() == .alertFirstButtonReturn else { return false }
         }
         var next = replace ? [] : rules
         var warnings: [String] = []
         var count = 0
-        for url in panel.urls.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+        for url in urls.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
             do {
                 let result = try RuleImporter.decodeFile(Data(contentsOf: url), filename: url.deletingPathExtension().lastPathComponent)
                 for var rule in result.rules {
@@ -146,11 +182,11 @@ final class RuleStore: ObservableObject {
                 warnings += result.warnings.map { url.lastPathComponent + ": " + $0 }
             } catch { warnings.append(url.lastPathComponent + ": " + error.localizedDescription) }
         }
-        if count > 0 && (!replace || warnings.isEmpty) { commit(next) }
         if replace && !warnings.isEmpty {
             message = "Replacement cancelled: some entries could not be imported. Existing rules were retained. " + warnings.joined(separator: "; ")
-            return
+            return false
         }
+        if count > 0 && !commit(next) { return false }
         let alert = NSAlert()
         alert.messageText = "Imported \(count) rules (disabled)"
         let importedNames = next.suffix(count).map(\.categoryName)
@@ -168,6 +204,7 @@ final class RuleStore: ObservableObject {
             alert.accessoryView = scroll
         }
         alert.runModal()
+        return count > 0
     }
     func exportFiles() {
         let panel = NSSavePanel()
