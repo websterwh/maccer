@@ -10,15 +10,10 @@ import Darwin
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tap = EventTap()
     private let updater = ReleaseUpdater()
-    private var selfTestRunning = false
     private var instanceLock: Int32 = -1
-    private let diagnosticToggle = NSMenuItem(title: "Start diagnostics…", action: #selector(toggleDiagnostics), keyEquivalent: "")
-    private let diagnosticExport = NSMenuItem(title: "Review / export report…", action: #selector(exportDiagnostics), keyEquivalent: "")
-    private let diagnosticClear = NSMenuItem(title: "Discard report", action: #selector(clearDiagnostics), keyEquivalent: "")
     private let ruleStore = RuleStore()
     private var settingsWindow: NSWindow?
     private var permissionRetry: Timer?
-    private var lastPermissionState = ""
     private var permissionAttempts = 0
     private let inputPermission = NSMenuItem(title: "Grant Input Monitoring…", action: #selector(requestInputPermission), keyEquivalent: "")
     private let postPermission = NSMenuItem(title: "Request event posting access…", action: #selector(requestPostPermission), keyEquivalent: "")
@@ -86,18 +81,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(postPermission)
         menu.addItem(permissionHelp)
         menu.addItem(retry)
-        let diagnosticItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
-        let diagnosticMenu = NSMenu(title: "Diagnostics")
-        diagnosticMenu.autoenablesItems = false
-        for item in [diagnosticToggle, diagnosticExport, diagnosticClear] {
-            item.target = self
-            diagnosticMenu.addItem(item)
-        }
-        diagnosticMenu.addItem(.separator())
-        add("Run automatic self-test…", #selector(runSelfTest), to: diagnosticMenu)
-        add("Trace Kitty shortcuts…", #selector(traceKitty), to: diagnosticMenu)
-        diagnosticItem.submenu = diagnosticMenu
-        menu.addItem(diagnosticItem)
         let updatesItem = NSMenuItem(title: "Updates", action: nil, keyEquivalent: "")
         let updatesMenu = NSMenu(title: "Updates")
         updatesMenu.autoenablesItems = false
@@ -109,7 +92,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updatesItem.submenu = updatesMenu
         menu.addItem(updatesItem)
         updater.configure(automatic: defaults.bool(forKey: "automaticUpdateChecks"))
-        tap.diagnostics.onChange = { [weak self] in self?.refreshMenu() }
         menu.addItem(.separator())
         add("Quit Maccer", #selector(quit), to: menu, key: "q")
         statusItem.menu = menu
@@ -125,40 +107,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         tap.stop()
         if instanceLock >= 0 { close(instanceLock); instanceLock = -1 }
-    }
-
-    @objc private func traceKitty() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.checkPermissions()
-            guard self.tap.isRunning else { self.showPermissionHelp(); return }
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "Trace Kitty shortcuts for 25 seconds?"
-            alert.informativeText = "Switch to a disposable Kitty session and try the failing shortcuts. Ctrl+D may close the session, and Ctrl+C interrupts a running command. Avoid typing passwords or private text. Only selected key codes and flags in Kitty, and secure keyboard input status, are recorded."
-            alert.addButton(withTitle: "Start trace")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-            self.tap.startKittyTrace { report in
-                NSApp.activate(ignoringOtherApps: true)
-                Diagnostics.previewAndSave(report: report, title: "Kitty shortcut trace", filename: "Maccer-kitty-trace.txt")
-            }
-        }
-    }
-
-    @objc private func runSelfTest() {
-        guard !selfTestRunning else { return }
-        selfTestRunning = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            NSApp.activate(ignoringOtherApps: true)
-            self.tap.runLiveProbe { [weak self] probe in
-                guard let self else { return }
-                let report = self.tap.selfTestReport(liveProbe: probe)
-                self.selfTestRunning = false
-                Diagnostics.previewAndSave(report: report, title: "Automatic self-test results", filename: "Maccer-self-test.txt")
-            }
-        }
     }
 
     @objc private func checkUpdates() { updater.check(manual: true) }
@@ -184,15 +132,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func checkPermissions() {
         guard statusItem != nil else { return }
         let ax = AXIsProcessTrusted()
-        let listen = CGPreflightListenEventAccess()
-        let post = CGPreflightPostEventAccess()
         if !ax && tap.isRunning { tap.stop() }
         if ax && !tap.isRunning { _ = tap.start() }
-        let state = "AX=\(ax) listen=\(listen) post=\(post) tap=\(tap.isRunning)"
-        if state != lastPermissionState {
-            tap.diagnostics.log("permission status: \(state)")
-            lastPermissionState = state
-        }
         refreshMenu()
         if tap.isRunning {
             permissionRetry?.invalidate(); permissionRetry = nil
@@ -242,73 +183,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
         login.isEnabled = true
         loginSettings.isHidden = nativeStatus != .requiresApproval
-        diagnosticToggle.title = tap.diagnostics.active ? "Stop diagnostics" : "Start diagnostics…"
-        diagnosticExport.isEnabled = tap.diagnostics.hasSession
-        diagnosticClear.isEnabled = tap.diagnostics.hasSession
         let needsAttention = !tap.isRunning || !ax || !post || !listen
-        let symbol = tap.diagnostics.active ? "record.circle" : needsAttention ? "exclamationmark.triangle" : "cursorarrow.click"
-        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tap.diagnostics.active ? "Maccer diagnostics recording" : "Maccer: " + status.title)
+        let symbol = needsAttention ? "exclamationmark.triangle" : "cursorarrow.click"
+        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Maccer: " + status.title)
         statusItem.button?.image?.isTemplate = true
-        statusItem.button?.toolTip = tap.diagnostics.active ? "Maccer: diagnostics recording (2 min maximum)" : "Maccer: " + status.title
+        statusItem.button?.toolTip = "Maccer: " + status.title
     }
-
-    @objc private func toggleDiagnostics() {
-        if tap.diagnostics.active { tap.diagnostics.stop(); return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let alert = NSAlert()
-            alert.messageText = "Start temporary diagnostics?"
-            alert.informativeText = "Records shortcut codes, modifiers, app IDs and rule decisions for up to two minutes in memory. Avoid typing passwords or private text while testing. Unmodified keys not used by rules are omitted by default. Nothing is uploaded. Starting replaces the previous report."
-            let full = NSButton(checkboxWithTitle: "Include all key codes (for missing key troubleshooting)", target: nil, action: nil)
-            full.frame = NSRect(x: 0, y: 0, width: 390, height: 24)
-            alert.accessoryView = full
-            alert.addButton(withTitle: "Start")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-            let info = Bundle.main.infoDictionary
-            let arch: String
-            #if arch(arm64)
-            arch = "arm64"
-            #else
-            arch = "x86_64"
-            #endif
-            let otherRemappers = NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier).filter {
-                let id = $0.lowercased()
-                return id.contains("karabiner") || id.contains("hammerspoon") || id.contains("bettertouchtool") || id.contains("keyboardmaestro")
-            }
-            let header = """
-            Version: \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?"))
-            macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)
-            Architecture: \(arch)
-            Accessibility: \(AXIsProcessTrusted())
-            Input Monitoring: \(CGPreflightListenEventAccess())
-            Event posting: \(CGPreflightPostEventAccess())
-            Event tap: \(self.tap.isRunning)
-            Other visible remappers: \(otherRemappers.isEmpty ? "none detected (background helpers may still run)" : otherRemappers.joined(separator: ", "))
-            Remapping enabled: \(self.tap.enabled)
-            Rules: \(self.ruleStore.rules.filter(\.enabled).count) enabled / \(self.ruleStore.rules.count)
-            Ctrl-click scope: \(self.tap.scope.systemWide ? "system-wide" : "selected apps (\(self.selectedApps.count))")
-            Native login status: \(SMAppService.mainApp.status.rawValue)
-            LaunchAgent present: \(self.fallbackLoginEnabled)
-            """
-            self.tap.diagnostics.start(header: header, includeUnmodified: full.state == .on)
-        }
-    }
-
-    @objc private func exportDiagnostics() {
-        DispatchQueue.main.async { [weak self] in self?.tap.diagnostics.previewAndSave() }
-    }
-    @objc private func clearDiagnostics() { tap.diagnostics.clear() }
 
     @objc private func toggleEnabled() {
         tap.enabled.toggle()
-        tap.diagnostics.log("remapping enabled: \(tap.enabled)")
         defaults.set(tap.enabled, forKey: "enabled")
         refreshMenu()
     }
 
     private func updateScope() {
-        tap.diagnostics.log("Ctrl-click scope changed")
         tap.scope = ApplicationScope(
             systemWide: defaults.bool(forKey: "systemWide"),
             identifiers: Set(selectedApps.keys)
@@ -418,8 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func requestInputPermission() {
         guard !CGPreflightListenEventAccess() else { checkPermissions(); return }
-        let granted = CGRequestListenEventAccess()
-        tap.diagnostics.log("Input Monitoring request returned \(granted)")
+        _ = CGRequestListenEventAccess()
         permissionAttempts = 0
         checkPermissions()
         if !CGPreflightListenEventAccess() {
@@ -432,7 +319,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func requestPostPermission() {
         guard !CGPreflightPostEventAccess() else { checkPermissions(); return }
         let granted = CGRequestPostEventAccess()
-        tap.diagnostics.log("event posting request returned \(granted)")
         if !granted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
@@ -504,8 +390,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleLogin() {
         let service = SMAppService.mainApp
-        tap.diagnostics.log("login toggle: native=\(service.status.rawValue) fallback=\(fallbackLoginEnabled)")
-        defer { tap.diagnostics.log("login result: native=\(service.status.rawValue) fallback=\(fallbackLoginEnabled)") }
         if fallbackLoginEnabled || service.status == .enabled || service.status == .requiresApproval {
             do {
                 if service.status == .enabled || service.status == .requiresApproval {
@@ -532,8 +416,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Some ad-hoc signed builds are not recognized by SMAppService.
                 // Offer a transparent per-user login agent, never install silently.
                 let alert = NSAlert()
-                let failure = error as NSError
-                tap.diagnostics.log("native login registration error \(failure.domain) code=\(failure.code)")
                 alert.messageText = "Native login item unavailable"
                 alert.informativeText = error.localizedDescription + "\n\nMaccer can instead create a per-user LaunchAgent that opens this copy at your next login. Install Maccer.app in a permanent location (preferably /Applications) first."
                 alert.addButton(withTitle: "Use LaunchAgent")
@@ -562,8 +444,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showLoginError(_ error: Error) {
-        let failure = error as NSError
-        tap.diagnostics.log("login error \(failure.domain) code=\(failure.code)")
         let alert = NSAlert()
         alert.messageText = "Could not change launch at login"
         alert.informativeText = error.localizedDescription
@@ -571,13 +451,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func quit() { tap.enabled = false; tap.stop(); NSApplication.shared.terminate(nil) }
-}
-
-// CI exercises the isolated harness without opening windows or installing a tap.
-if CommandLine.arguments.contains("--self-test-ci") {
-    let (ok, report) = EventTap().selfTestControls()
-    print(report)
-    exit(ok ? 0 : 1)
 }
 
 let app = NSApplication.shared

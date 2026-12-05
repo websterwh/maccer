@@ -45,10 +45,6 @@ Imported rule sets may overlap. In particular, Windows-style shortcut packs can 
 
 Run swift test. CI compiles, tests, verifies architectures and signs the app before uploading a ZIP. Manual checks on Sonoma: physical and tap-to-click, Ctrl+Shift+click, regular and secondary clicks, app scopes, keyboard copy/paste and repeats, recording, Finder text vs file focus, command tap, launch at login, and coexistence with Karabiner.
 
-## Temporary diagnostics
-
-Menu bar → Diagnostics → Start diagnostics. Reproduce the problem, then stop and review/export the text report. Recording stops automatically after two minutes and stores at most 1,500 entries in memory. Ordinary unmodified keys unrelated to rules are omitted by default; a separate checkbox permits recording all delivered key codes for missing-key tests. Never type sensitive information while recording. Reports include shortcut codes, bundle IDs, rule names, match/rejection reasons, input/output and timing, event-tap recovery, and permission/login state. No text payloads, clipboard contents, window titles, mouse coordinates or shell bodies are collected. Review before sharing; no automatic upload. Discard clears the report; quitting clears memory. Only events delivered to the session event tap are observable.
-
 ## Grouped rules and permission recovery
 
 Native configuration now uses a versioned `categories` array. Each category has a title and ordered rules; legacy flat arrays still load. Karabiner file titles become category names, and grouped Karabiner imports may use `categories` containing `title` and `rules`. Enable/disable entire categories, collapse them, or rename them in Settings. Rules retain their original global priority order even if a category appears more than once in storage. Existing flat rules are shown as Ungrouped because source categories were not retained by older versions.
@@ -63,11 +59,11 @@ The Import JSON button opens a file picker directly and adds the selected files 
 
 ### Testing keyboard shortcuts
 
-Disable overlapping Karabiner complex modifications (quitting its settings window alone does not stop its background remapping). Maccer receives logical events after upstream keyboard transformations; it cannot recover an original Ctrl+C if another remapper already turned it into Cmd+C. Test outside Maccer's Settings window, which intentionally bypasses remaps. The menu exposes Input Monitoring and event-posting access separately, even if the event tap is running. The engine now sends explicit modifier transitions around remapped keyboard output, restores the original flags, and posts multi-action sequences downstream of its own event tap. Diagnostics report generated transitions and source process IDs; a matching rule is not proof that the destination app accepted the generated hotkey.
+Disable overlapping Karabiner complex modifications (quitting its settings window alone does not stop its background remapping). Maccer receives logical events after upstream keyboard transformations; it cannot recover an original Ctrl+C if another remapper already turned it into Cmd+C. Test outside Maccer's Settings window, which intentionally bypasses remaps. The menu exposes Input Monitoring and event-posting access separately, even if the event tap is running. The engine now sends explicit modifier transitions around remapped keyboard output, restores the original flags, and posts multi-action sequences downstream of its own event tap. A matching rule is not proof that the destination app accepted the generated hotkey.
 
 ### Pause, quit, and keyboard testing
 
-Pause remapping prevents new remaps while finishing any previously mapped key release. Closing Settings leaves the menu-bar app running; Quit Maccer terminates it and releases the event tap. A per-user instance lock prevents duplicate copies of this version from processing the same input. Maccer cannot change shortcuts already transformed by the keyboard, macOS modifier settings or another remapper. Diagnostic output includes the delivered keyboard type and explicit paused passthrough. Shell actions use the user's home directory and include common MacPorts/Homebrew binary directories in PATH; stdout and stderr are discarded to protect privacy. Finder's editable controls are excluded more conservatively.
+Pause remapping prevents new remaps while finishing any previously mapped key release. Closing Settings leaves the menu-bar app running; Quit Maccer terminates it and releases the event tap. A per-user instance lock prevents duplicate copies of this version from processing the same input. Maccer cannot change shortcuts already transformed by the keyboard, macOS modifier settings or another remapper. Shell actions use the user's home directory and include common MacPorts/Homebrew binary directories in PATH; stdout and stderr are discarded to protect privacy. Finder's editable controls are excluded more conservatively.
 
 ## Releases and updates
 
@@ -78,12 +74,6 @@ Menu bar → Updates → Check for updates uses GitHub's public release API dire
 ### Persistent macOS permissions
 
 The bundle identifier remains com.websterwh.maccer. Ad-hoc builds can lose TCC authorization whenever the executable changes. For a stable publisher identity, configure GitHub Actions secrets MACCER_CERTIFICATE_P12 (base64-encoded Developer ID Application certificate and private key), MACCER_CERTIFICATE_PASSWORD and MACCER_SIGN_IDENTITY. Optional notarization uses MACCER_APPLE_ID, MACCER_APPLE_TEAM_ID and MACCER_APPLE_APP_PASSWORD. Do not commit credentials. The first switch from an ad-hoc to Developer ID build can require reauthorization; consistent subsequent signing should normally preserve permission, subject to macOS. Until credentials are configured, releases are ad-hoc signed and not notarized.
-
-### Temporary automatic self-test
-
-Disable overlapping remappers and use Diagnostics → Run automatic self-test. A tagged F20 key release checks whether the live session callback receives posted events (no key-down is sent). Each enabled rule is then exercised in an isolated copy of the real event engine, using a synthesized matching app/focus/variable context. It captures keyboard and mouse output and records shell/app actions without executing them. It checks output, held-state cleanup, modifier restoration, actual rule priority in that context, paused input and terminal/Finder regressions. Save the preview as Maccer-self-test.txt. Disabled rules and contexts that cannot be synthesized are explicitly skipped. This does not verify physical HID input, actual application behavior or shell commands; there is no upload or configuration change. The temporary test implementation can be removed after troubleshooting.
-
-The automatic self-test now checks known positive and negative controls before evaluating installed rules. If the harness cannot actually transform a known shortcut or capture a dry-run shell action, it reports an invalid test instead of misclassifying every installed rule. CI runs the same isolated controls against the compiled macOS binary; no live event posting or permission prompts are needed for those controls.
 
 ### Free local signing (optional, personal Macs)
 
@@ -105,10 +95,6 @@ Future updater installations of verified ad-hoc GitHub releases use the installe
 
 This feature is opt-in by signing the installed copy. It never edits TCC, creates signing keys, changes trust settings, or exports credentials.
 
-### Kitty troubleshooting
-
-The temporary Diagnostics → Trace Kitty shortcuts command samples secure keyboard input and records only designated shortcut key codes while Kitty is frontmost, including modifier sides, input keyboard type, candidate rule and result. If secure keyboard input is enabled, the system can suppress global event taps. The test does not disable it. Kitty's default Ctrl+Shift+C/V are native copy/paste, and the installed Windows-style rules may also map these to Cmd+C/V. The automatic simulation checks both valid outputs, but real terminal input still requires a live trace.
-
 Update checks bypass local HTTP caches. If the public REST API fails, Maccer resolves the official GitHub latest-release page to a validated stable tag instead. Checksum, ZIP, signature and local signing continuity checks still apply. Errors identify the request stage and HTTP status; the fallback does not bypass release validation.
 
-Permission status is always available in the menu and distinguishes Accessibility, Input Monitoring, event posting and a running keyboard event tap. A warning icon indicates incomplete authorization. If the Input Monitoring request does not grant access, Maccer displays the actual status and links to the privacy panes. A Kitty trace is blocked if the event tap is unavailable; the secure-input flag is system-wide and does not identify its owner.
+Permission status is always available in the menu and distinguishes Accessibility, Input Monitoring, event posting and a running keyboard event tap. A warning icon indicates incomplete authorization. If the Input Monitoring request does not grant access, Maccer displays the actual status and links to the privacy panes.
