@@ -20,6 +20,29 @@ final class RuleTests: XCTestCase {
         XCTAssertFalse(rule.matches(input, bundle: "com.apple.Terminal", path: "", variable: { _ in "0" }))
         XCTAssertFalse(rule.matches(input, bundle: "", path: "/Applications/Remote Desktop.app", variable: { _ in "0" }))
     }
+    func testArrowMetadataDoesNotPreventWindowsNavigation() throws {
+        let result = try decode(#"{"manipulators":[{"type":"basic","from":{"key_code":"left_arrow","modifiers":{"mandatory":["control"],"optional":["caps_lock"]}},"to":[{"key_code":"left_arrow","modifiers":["left_option"]}]},{"type":"basic","from":{"key_code":"left_arrow","modifiers":{"mandatory":["option"],"optional":["caps_lock"]}},"to":[{"key_code":"open_bracket","modifiers":["left_command"]}]}]}"#)
+        XCTAssertEqual(result.rules.count, 2)
+        for code in UInt16(123)...UInt16(126) {
+            let raw = KeyboardEventFlags.encoded(Modifiers.control | Modifiers.shift, keyCode: code)
+            XCTAssertEqual(raw, Modifiers.control | Modifiers.shift | Modifiers.fn | KeyboardEventFlags.numericPad)
+            XCTAssertEqual(KeyboardEventFlags.logical(raw, keyCode: code, physicalFnDown: false), Modifiers.control | Modifiers.shift)
+            XCTAssertEqual(KeyboardEventFlags.logical(raw, keyCode: code, physicalFnDown: true), Modifiers.control | Modifiers.shift | Modifiers.fn)
+        }
+        for (rule, modifier) in zip(result.rules, [Modifiers.control, Modifiers.option]) {
+            let raw = KeyboardEventFlags.encoded(modifier, keyCode: 123)
+            let flags = KeyboardEventFlags.logical(raw, keyCode: 123, physicalFnDown: false)
+            XCTAssertTrue(rule.matches(Stroke(code: 123, modifiers: flags & Modifiers.all)))
+            XCTAssertFalse(rule.matches(Stroke(code: 123, modifiers: (flags | Modifiers.fn) & Modifiers.all)))
+            let output = try XCTUnwrap(rule.actions.first?.stroke)
+            let target = ModifierTransition.normalized(output.modifiers | (output.sides ?? 0))
+            XCTAssertFalse(ModifierTransition.steps(from: flags, to: target).contains { $0.code == 63 })
+            let encoded = KeyboardEventFlags.encoded(target, keyCode: output.code)
+            XCTAssertEqual(encoded & Modifiers.fn != 0, output.code == 123)
+            XCTAssertEqual(encoded & KeyboardEventFlags.numericPad != 0, output.code == 123)
+        }
+        XCTAssertEqual(KeyboardEventFlags.logical(Modifiers.fn | Modifiers.control, keyCode: 8, physicalFnDown: false), Modifiers.fn | Modifiers.control)
+    }
     func testFinderStateAndFocus() throws {
         let result = try decode(#"{"manipulators":[{"type":"basic","from":{"key_code":"v","modifiers":{"mandatory":["control"]}},"to":[{"key_code":"v","modifiers":["command","option"]},{"set_variable":{"name":"cut","value":0}}],"conditions":[{"type":"frontmost_application_if","bundle_identifiers":["^com[.]apple[.]finder$"]},{"type":"variable_if","name":"cut","value":1},{"type":"expression_unless","expression":"accessibility.focused_ui_element.role_string like 'AXText*'"}]}]}"#)
         let rule = CompiledRule(try XCTUnwrap(result.rules.first))

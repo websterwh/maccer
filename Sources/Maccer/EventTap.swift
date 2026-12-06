@@ -34,6 +34,7 @@ final class EventTap {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var remapper = ClickRemapper()
+    private var physicalFnDown = false
     private var held: [Stroke: Held] = [:]
     private var taps: [UInt16: (rule: RemapRule, start: TimeInterval, pending: CGEvent?)] = [:]
     private let marker = Int64(0x4D4143434552)
@@ -114,6 +115,7 @@ final class EventTap {
     private func resetState() {
         // Release only output keys/buttons still held, and restore real flags.
         let physicalFlags = CGEventSource.flagsState(.hidSystemState).rawValue
+        physicalFnDown = physicalFlags & Modifiers.fn != 0
         for item in held.values {
             if let s = item.output, let original = CGEvent(source: syntheticSource),
                let release = makeEvent(s, phase: .up, original: original) {
@@ -129,9 +131,16 @@ final class EventTap {
         remapper.reset()
     }
 
+    private func logicalFlags(_ event: CGEvent) -> UInt64 {
+        let flags = event.flags.rawValue
+        guard event.type == .keyDown || event.type == .keyUp else { return flags }
+        let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        return KeyboardEventFlags.logical(flags, keyCode: code, physicalFnDown: physicalFnDown)
+    }
+
     private enum Phase { case down, up, drag }
     private func input(_ type: CGEventType, _ event: CGEvent) -> (Stroke, Phase)? {
-        let flags = event.flags.rawValue & Modifiers.all
+        let flags = logicalFlags(event) & Modifiers.all
         let sides = event.flags.rawValue & Modifiers.sideMask
         let code: UInt16
         let phase: Phase
@@ -216,7 +225,8 @@ final class EventTap {
             guard let button = CGMouseButton(rawValue: UInt32(stroke.code)) else { return nil }
             event = CGEvent(mouseEventSource: syntheticSource, mouseType: kind, mouseCursorPosition: original.location, mouseButton: button)
         }
-        event?.flags = CGEventFlags(rawValue: stroke.modifiers | (stroke.sides ?? 0))
+        let flags = stroke.modifiers | (stroke.sides ?? 0)
+        event?.flags = CGEventFlags(rawValue: stroke.kind == "key" ? KeyboardEventFlags.encoded(flags, keyCode: stroke.code) : flags)
         event?.setIntegerValueField(.eventSourceUserData, value: marker)
         return event
     }
@@ -253,7 +263,7 @@ final class EventTap {
     /// which may track modifier state rather than only the flags on a key.
     /// Restore incoming flags immediately, even when the physical key is held.
     private func deliver(_ output: Stroke, input: Stroke, phase: Phase, event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
-        let originalFlags = event.flags.rawValue
+        let originalFlags = logicalFlags(event)
         // Build keyboard replacements from our private event source; don't
         // repost a mutated hardware event with the original Unicode payload.
         let mapped: CGEvent?
@@ -263,11 +273,10 @@ final class EventTap {
             mapped = replacement(output, input: input, phase: phase, event: event)
         }
         guard let replacement = mapped else { return nil }
-        guard output.kind == "key", phase != .drag, proxy != nil else { return replacement }
-        let target = ModifierTransition.normalized((replacement.flags.rawValue & (Modifiers.all | Modifiers.sideMask)) | (originalFlags & ~(Modifiers.all | Modifiers.sideMask)), preferring: originalFlags)
-        let transitions = ModifierTransition.steps(from: originalFlags, to: target)
-        guard !transitions.isEmpty else { replacement.flags = CGEventFlags(rawValue: target); return replacement }
-        replacement.flags = CGEventFlags(rawValue: target)
+        guard output.kind == "key", phase != .drag else { return replacement }
+        let target = ModifierTransition.normalized(output.modifiers | (output.sides ?? 0) | (originalFlags & ~(Modifiers.all | Modifiers.sideMask)), preferring: originalFlags)
+        replacement.flags = CGEventFlags(rawValue: KeyboardEventFlags.encoded(target, keyCode: output.code))
+        guard proxy != nil, !ModifierTransition.steps(from: originalFlags, to: target).isEmpty else { return replacement }
         emitModifiers(from: originalFlags, to: target, proxy: proxy)
         emit(replacement, proxy: proxy)
         emitModifiers(from: target, to: originalFlags, proxy: proxy)
@@ -298,14 +307,15 @@ final class EventTap {
         for action in actions {
             if var stroke = action.stroke, action.kind == "stroke" {
                 stroke.modifiers |= extra
-                let source = original.flags.rawValue
+                let source = logicalFlags(original)
                 let target = ModifierTransition.normalized(stroke.modifiers | (stroke.sides ?? 0), preferring: source)
                 guard let down = makeEvent(stroke, phase: .down, original: original),
                       let up = makeEvent(stroke, phase: .up, original: original) else { continue }
                 if stroke.kind == "key" {
                     emitModifiers(from: source, to: target, proxy: proxy)
-                    down.flags = CGEventFlags(rawValue: target)
-                    up.flags = CGEventFlags(rawValue: target)
+                    let encoded = KeyboardEventFlags.encoded(target, keyCode: stroke.code)
+                    down.flags = CGEventFlags(rawValue: encoded)
+                    up.flags = CGEventFlags(rawValue: encoded)
                 }
                 emit(down, proxy: proxy)
                 emit(up, proxy: proxy)
@@ -388,6 +398,9 @@ final class EventTap {
         }
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
         if type == .flagsChanged {
+            if event.getIntegerValueField(.keyboardEventKeycode) == 63 {
+                physicalFnDown = event.flags.rawValue & Modifiers.fn != 0
+            }
             if enabled && (!taps.isEmpty || index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
                 return handleModifier(event, app: NSWorkspace.shared.frontmostApplication, proxy: proxy)
             }

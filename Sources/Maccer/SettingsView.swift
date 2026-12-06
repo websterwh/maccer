@@ -423,7 +423,15 @@ private struct CaptureBox: NSViewRepresentable {
             NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 7, yRadius: 7).fill()
             ("Press a shortcut or click inside this area" as NSString).draw(at: NSPoint(x: 10, y: 12), withAttributes: [.foregroundColor: NSColor.labelColor, .font: NSFont.systemFont(ofSize: 13)])
         }
-        override func keyDown(with event: NSEvent) { capture?(Stroke(code: event.keyCode, modifiers: UInt64(event.modifierFlags.rawValue) & Modifiers.all)) }
+        private var physicalFnDown = false
+        override func flagsChanged(with event: NSEvent) {
+            if event.keyCode == 63 { physicalFnDown = event.modifierFlags.contains(.function) }
+            super.flagsChanged(with: event)
+        }
+        override func keyDown(with event: NSEvent) {
+            let flags = KeyboardEventFlags.logical(UInt64(event.modifierFlags.rawValue), keyCode: event.keyCode, physicalFnDown: physicalFnDown)
+            capture?(Stroke(code: event.keyCode, modifiers: flags & Modifiers.all))
+        }
         override func performKeyEquivalent(with event: NSEvent) -> Bool { keyDown(with: event); return true }
         override func mouseDown(with event: NSEvent) { mouse(event) }
         override func rightMouseDown(with event: NSEvent) { mouse(event) }
