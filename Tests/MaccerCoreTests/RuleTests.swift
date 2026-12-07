@@ -43,6 +43,38 @@ final class RuleTests: XCTestCase {
         }
         XCTAssertEqual(KeyboardEventFlags.logical(Modifiers.fn | Modifiers.control, keyCode: 8, physicalFnDown: false), Modifiers.fn | Modifiers.control)
     }
+    func testForwardDeleteMetadataAndFinderRules() throws {
+        let result = try decode(#"{"manipulators":[{"type":"basic","from":{"key_code":"delete_forward","modifiers":{"mandatory":["shift"]}},"to":[{"key_code":"delete_or_backspace","modifiers":["left_command","left_option"]}],"conditions":[{"type":"frontmost_application_if","bundle_identifiers":["^com[.]apple[.]finder$"]}]},{"type":"basic","from":{"key_code":"delete_forward","modifiers":{"optional":["caps_lock"]}},"to":[{"key_code":"delete_or_backspace","modifiers":["left_command"]}],"conditions":[{"type":"frontmost_application_if","bundle_identifiers":["^com[.]apple[.]finder$"]},{"type":"expression_unless","expression":"accessibility.focused_ui_element.role_string like 'AXText*'"}]},{"type":"basic","from":{"key_code":"delete_forward","modifiers":{"mandatory":["control"],"optional":["caps_lock"]}},"to":[{"key_code":"delete_forward","modifiers":["left_option"]}]}]}"#)
+        XCTAssertTrue(result.warnings.isEmpty)
+        XCTAssertEqual(result.rules.count, 3)
+        for (rule, modifier) in zip(result.rules, [Modifiers.shift, 0, Modifiers.control]) {
+            let flags = KeyboardEventFlags.logical(Modifiers.fn | modifier, keyCode: 117, physicalFnDown: false)
+            let stroke = Stroke(code: 117, modifiers: flags & Modifiers.all)
+            XCTAssertTrue(CompiledRule(rule).matches(stroke, bundle: "com.apple.finder", path: "", variable: { _ in "AXOutline" }))
+            XCTAssertFalse(rule.matches(Stroke(code: 117, modifiers: flags | Modifiers.fn)))
+            let output = try XCTUnwrap(rule.actions.first?.stroke)
+            let target = ModifierTransition.normalized(output.modifiers | (output.sides ?? 0))
+            XCTAssertFalse(ModifierTransition.steps(from: flags, to: target).contains { $0.code == 63 })
+            let encoded = KeyboardEventFlags.encoded(target, keyCode: output.code)
+            XCTAssertEqual(encoded & Modifiers.fn != 0, output.code == 117)
+            XCTAssertEqual(encoded & KeyboardEventFlags.numericPad, 0)
+        }
+        let delete = CompiledRule(result.rules[1])
+        XCTAssertFalse(delete.matches(Stroke(code: 117), bundle: "com.apple.finder", path: "", variable: { _ in "AXTextField" }))
+        XCTAssertFalse(delete.matches(Stroke(code: 117), bundle: "org.mozilla.firefox", path: "", variable: { _ in "AXOutline" }))
+    }
+    func testFunctionKeyMetadataDoesNotChangePhysicalFnOrBackspace() {
+        for code in [UInt16(96), 114, 115, 116, 117, 119, 121, 122] {
+            let flags = KeyboardEventFlags.encoded(Modifiers.shift, keyCode: code)
+            XCTAssertEqual(flags, Modifiers.shift | Modifiers.fn)
+            XCTAssertEqual(KeyboardEventFlags.logical(flags, keyCode: code, physicalFnDown: false), Modifiers.shift)
+            XCTAssertEqual(KeyboardEventFlags.logical(flags, keyCode: code, physicalFnDown: true), flags)
+        }
+        XCTAssertEqual(KeyboardEventFlags.encoded(Modifiers.option, keyCode: 51), Modifiers.option)
+        XCTAssertEqual(KeyboardEventFlags.logical(Modifiers.fn | Modifiers.control, keyCode: 51, physicalFnDown: true), Modifiers.fn | Modifiers.control)
+        XCTAssertFalse(KeyboardEventFlags.isFunctionKey(63))
+        XCTAssertFalse(KeyboardEventFlags.isFunctionKey(82))
+    }
     func testFinderStateAndFocus() throws {
         let result = try decode(#"{"manipulators":[{"type":"basic","from":{"key_code":"v","modifiers":{"mandatory":["control"]}},"to":[{"key_code":"v","modifiers":["command","option"]},{"set_variable":{"name":"cut","value":0}}],"conditions":[{"type":"frontmost_application_if","bundle_identifiers":["^com[.]apple[.]finder$"]},{"type":"variable_if","name":"cut","value":1},{"type":"expression_unless","expression":"accessibility.focused_ui_element.role_string like 'AXText*'"}]}]}"#)
         let rule = CompiledRule(try XCTUnwrap(result.rules.first))
