@@ -34,6 +34,7 @@ final class ReleaseUpdater {
     }
 
     func configure(automatic: Bool, installAutomatically: Bool = false) {
+        LocalSigning.rememberInstalledIdentity(Bundle.main.bundleURL)
         consumeInstallReceipt()
         timer?.invalidate()
         timer = nil
@@ -75,7 +76,12 @@ final class ReleaseUpdater {
         let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
         let result = busy ? progress : defaults.string(forKey: "lastUpdateResult") ?? "No result recorded"
         let installation = defaults.string(forKey: "lastUpdateInstallResult").map { "\n\nLast installation: \($0)" } ?? ""
-        inform("Maccer update status", "Installed: \(current)\nLast check: \(last)\nNext check: \(next)\nAutomatic installation: \(automaticInstall ? "On" : "Off — ask before installing")\n\n\(result)" + installation)
+        let signing = (try? LocalSigning.fingerprint(Bundle.main.bundleURL)) != nil
+            ? "Local signing active"
+            : LocalSigning.rememberedFingerprint != nil
+                ? "Remembered local identity — restored on next compatible update"
+                : "No local signing identity"
+        inform("Maccer update status", "Installed: \(current)\nSigning: \(signing)\nLast check: \(last)\nNext check: \(next)\nAutomatic installation: \(automaticInstall ? "On" : "Off — ask before installing")\n\n\(result)" + installation)
     }
 
     private func idleForUpdate() -> Bool {
@@ -132,7 +138,7 @@ final class ReleaseUpdater {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "Maccer \(release.tag_name) is available"
-            let local = (try? LocalSigning.fingerprint(Bundle.main.bundleURL)) != nil
+            let local = (try? LocalSigning.fingerprint(Bundle.main.bundleURL)) != nil || LocalSigning.rememberedFingerprint != nil
             let signingNote = local
                 ? "\n\nThis copy uses your Maccer Local Signing certificate. The updater will re-sign the verified download with that exact local identity before installing it. Keychain may request approval."
                 : "\n\nAd-hoc signed builds may require renewed macOS privacy permission after an update."
@@ -271,6 +277,7 @@ final class ReleaseUpdater {
             try fm.moveItem(at: download, to: zip)
             // Hash, unzip, and verify off the input event tap's main run loop.
             let tag = release.tag_name
+            let remembered = LocalSigning.rememberedFingerprint
             try await Task.detached(priority: .utility) {
                 let file = try FileHandle(forReadingFrom: zip)
                 defer { try? file.close() }
@@ -294,7 +301,9 @@ final class ReleaseUpdater {
                     throw RuleError.invalid("Could not identify the installed app signature.")
                 }
                 let team = String(line.dropFirst("TeamIdentifier=".count))
-                if team == "not set", let fingerprint = try LocalSigning.fingerprint(installed) {
+                let currentLocal = try LocalSigning.fingerprint(installed)
+                let isAdHoc = signatureInfo.split(separator: "\n").contains("Signature=adhoc")
+                if team == "not set", let fingerprint = currentLocal ?? (isAdHoc ? remembered : nil) {
                     // Do not overwrite a publisher-signed release with a local
                     // signature. Switching to Developer ID requires a manual
                     // migration with explicit approval.
@@ -307,7 +316,11 @@ final class ReleaseUpdater {
                     // version, identifier and signature have been checked.
                     _ = try Self.run("/usr/bin/codesign", ["--force", "--sign", fingerprint, "--timestamp=none", app.path])
                     _ = try Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
-                    try LocalSigning.verifyContinuity(previous: installed, replacement: app, fingerprint: fingerprint)
+                    if currentLocal != nil {
+                        try LocalSigning.verifyContinuity(previous: installed, replacement: app, fingerprint: fingerprint)
+                    } else {
+                        try LocalSigning.verifyRestoration(replacement: app, fingerprint: fingerprint)
+                    }
                 } else if team != "not set" {
                     guard team.count == 10, team.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) }) else {
                         throw RuleError.invalid("Unexpected signing team.")

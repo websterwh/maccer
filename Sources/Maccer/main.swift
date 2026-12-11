@@ -17,10 +17,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsWindow: NSWindow?
     private var permissionRetry: Timer?
     private var permissionAttempts = 0
-    private let inputPermission = NSMenuItem(title: "Grant Input Monitoring…", action: #selector(requestInputPermission), keyEquivalent: "")
-    private let postPermission = NSMenuItem(title: "Request event posting access…", action: #selector(requestPostPermission), keyEquivalent: "")
-    private let permissionHelp = NSMenuItem(title: "Permission status…", action: #selector(showPermissionHelp), keyEquivalent: "")
-    private let permission = NSMenuItem(title: "Request Accessibility Permission", action: #selector(requestPermission), keyEquivalent: "")
+    private let permissionSectionStart = NSMenuItem.separator()
+    private let permissionSectionEnd = NSMenuItem.separator()
+    private let inputPermission = NSMenuItem(title: "Open Input Monitoring settings…", action: #selector(requestInputPermission), keyEquivalent: "")
+    private let permissionHelp = NSMenuItem(title: "Permissions", action: nil, keyEquivalent: "")
+    private let permissionMenu = NSMenu(title: "Permissions")
+    private let permission = NSMenuItem(title: "Open Accessibility settings…", action: #selector(requestPermission), keyEquivalent: "")
     private let retry = NSMenuItem(title: "Retry Event Tap", action: #selector(retryTap), keyEquivalent: "")
     private let externalModeItem = NSMenuItem(title: "Use external HID remapper…", action: #selector(toggleExternalMode), keyEquivalent: "")
     private var externalMode: Bool { defaults.bool(forKey: "externalHIDMode") }
@@ -83,16 +85,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(loginSettings)
         menu.addItem(.separator())
         add("Settings…", #selector(showSettings), to: menu, key: ",")
+        menu.addItem(permissionSectionStart)
         permission.target = self
         retry.target = self
         menu.addItem(permission)
         inputPermission.target = self
-        permissionHelp.target = self
-        postPermission.target = self
         menu.addItem(inputPermission)
-        menu.addItem(postPermission)
+        permissionMenu.autoenablesItems = false
+        permissionHelp.submenu = permissionMenu
         menu.addItem(permissionHelp)
         menu.addItem(retry)
+        menu.addItem(permissionSectionEnd)
         let updatesItem = NSMenuItem(title: "Updates", action: nil, keyEquivalent: "")
         let updatesMenu = NSMenu(title: "Updates")
         updatesMenu.autoenablesItems = false
@@ -104,6 +107,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoInstallItem.target = self
         updatesMenu.addItem(autoInstallItem)
         add("Update status…", #selector(showUpdateStatus), to: updatesMenu)
+        if (try? LocalSigning.fingerprint(Bundle.main.bundleURL)) == nil && LocalSigning.rememberedFingerprint != nil {
+            add("Forget remembered local signing identity", #selector(forgetSigningIdentity(_:)), to: updatesMenu)
+        }
         updatesItem.submenu = updatesMenu
         menu.addItem(updatesItem)
         configureUpdater()
@@ -114,7 +120,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         checkPermissions()
-        if !externalMode && !AXIsProcessTrusted() && !tap.isRunning { requestPermission() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -141,6 +146,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showUpdateStatus() { updater.showStatus() }
+
+    @objc private func forgetSigningIdentity(_ sender: NSMenuItem) {
+        LocalSigning.forgetRememberedIdentity()
+        sender.isHidden = true
+    }
 
     @objc private func toggleAutoInstall(_ sender: NSMenuItem) {
         guard defaults.bool(forKey: "automaticUpdateChecks") else { return }
@@ -232,11 +242,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         externalModeItem.state = externalMode ? .on : .off
         scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
         rebuildScopeMenu()
-        permission.isHidden = externalMode || ax
+        permission.isHidden = externalMode || (ax && post)
         inputPermission.isHidden = externalMode || listen
-        postPermission.isHidden = externalMode || post
-        permissionHelp.isHidden = false
+        permissionHelp.isHidden = externalMode
         retry.isHidden = externalMode || tap.isRunning
+        permissionSectionStart.isHidden = externalMode
+        permissionSectionEnd.isHidden = externalMode
+        permissionHelp.title = ax && listen && post && tap.isRunning ? "Permissions — Granted" : "Permissions — Attention needed"
+        rebuildPermissionMenu(ax: ax, listen: listen, post: post)
         let nativeStatus = SMAppService.mainApp.status
         login.state = fallbackLoginEnabled || nativeStatus == .enabled ? .on : (nativeStatus == .requiresApproval ? .mixed : .off)
         login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
@@ -247,6 +260,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Maccer: " + status.title)
         statusItem.button?.image?.isTemplate = true
         statusItem.button?.toolTip = "Maccer: " + status.title
+    }
+
+    private func rebuildPermissionMenu(ax: Bool, listen: Bool, post: Bool) {
+        permissionMenu.removeAllItems()
+        for (name, granted) in [
+            ("Accessibility", ax), ("Input Monitoring", listen),
+            ("Event posting", post), ("Event tap running", tap.isRunning)
+        ] {
+            let row = NSMenuItem(title: name + (granted ? ": Granted" : ": Not available"), action: nil, keyEquivalent: "")
+            row.state = granted ? .on : .off
+            row.isEnabled = false
+            permissionMenu.addItem(row)
+        }
+        permissionMenu.addItem(.separator())
+        add("Accessibility settings…", #selector(requestPermission), to: permissionMenu)
+        add("Input Monitoring settings…", #selector(requestInputPermission), to: permissionMenu)
+        if !ax || !listen || !post || !tap.isRunning {
+            let hint = NSMenuItem(title: "If already enabled, remove and re-add Maccer", action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            permissionMenu.addItem(hint)
+        }
     }
 
     @objc private func toggleExternalMode() {
@@ -407,33 +441,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func requestPermission() {
-        guard !tap.isRunning && !AXIsProcessTrusted() else { checkPermissions(); return }
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(url) }
-        permissionAttempts = 0
-        checkPermissions()
+        openPermissionPane("Privacy_Accessibility")
     }
 
     @objc private func requestInputPermission() {
-        guard !CGPreflightListenEventAccess() else { checkPermissions(); return }
-        _ = CGRequestListenEventAccess()
-        permissionAttempts = 0
-        checkPermissions()
-        if !CGPreflightListenEventAccess() {
-            // A previously denied or stale authorization may not prompt again.
-            // Explain the actual result rather than silently opening Settings.
-            DispatchQueue.main.async { [weak self] in self?.presentPermissionStatus(preferInput: true) }
-        }
+        openPermissionPane("Privacy_ListenEvent")
     }
 
-    @objc private func requestPostPermission() {
-        guard !CGPreflightPostEventAccess() else { checkPermissions(); return }
-        let granted = CGRequestPostEventAccess()
-        if !granted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+    private func openPermissionPane(_ pane: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+                NSWorkspace.shared.open(url)
+            }
+            self.permissionAttempts = 0
+            self.checkPermissions()
         }
-        checkPermissions()
     }
 
     @objc private func retryTap() {
@@ -442,45 +465,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !AXIsProcessTrusted() { requestPermission(); return }
         if !tap.isRunning { _ = tap.start() }
         checkPermissions()
-    }
-
-    @objc private func showPermissionHelp() { presentPermissionStatus(preferInput: false) }
-
-    private func presentPermissionStatus(preferInput: Bool) {
-        checkPermissions()
-        NSApp.activate(ignoringOtherApps: true)
-        let ax = AXIsProcessTrusted()
-        let listen = CGPreflightListenEventAccess()
-        let post = CGPreflightPostEventAccess()
-        let running = tap.isRunning
-        let alert = NSAlert()
-        alert.messageText = externalMode ? "External HID remapper selected" : running && ax && listen && post ? "Maccer permissions granted" : "Maccer permission status — attention needed"
-        var detail = """
-        Accessibility: \(ax ? "Granted" : "Not granted")
-        Input Monitoring: \(listen ? "Granted" : "Not granted")
-        Event posting: \(post ? "Granted" : "Not granted")
-        Keyboard event tap: \(running ? "Running" : "Not running")
-
-        Installed copy: \(Bundle.main.bundlePath)
-        """
-        if externalMode {
-            detail += "\n\nMaccer's event tap is intentionally stopped. Your external remapper manages its own permissions."
-        } else if !listen || !ax || !post || !running {
-            detail += "\n\nNo macOS prompt does not mean permission was granted. Open the appropriate Privacy & Security pane, verify the entry for this installed copy, and enable it. If an old entry is enabled but access remains denied, remove just that entry and add the installed app again. Quit and reopen Maccer afterward. Maccer cannot authorize itself."
-        }
-        alert.informativeText = detail
-        let inputFirst = preferInput || (ax && !listen)
-        alert.addButton(withTitle: inputFirst ? "Input Monitoring Settings" : "Accessibility Settings")
-        alert.addButton(withTitle: inputFirst ? "Accessibility Settings" : "Input Monitoring Settings")
-        alert.addButton(withTitle: "Close")
-        let response = alert.runModal()
-        if response == .alertFirstButtonReturn || response == .alertSecondButtonReturn {
-            let input = response == .alertFirstButtonReturn ? inputFirst : !inputFirst
-            let pane = input ? "Privacy_ListenEvent" : "Privacy_Accessibility"
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
-                NSWorkspace.shared.open(url)
-            }
-        }
     }
 
     @objc private func showSettings() {

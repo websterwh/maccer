@@ -8,6 +8,26 @@ import MaccerCore
 /// changes trust settings, grants TCC access, or signs unrelated applications.
 enum LocalSigning {
     static let certificateName = "Maccer Local Signing"
+    private static let preferenceKey = "rememberedLocalSigningFingerprint"
+
+    // Record only a validated, already opted-in installed identity. A manual
+    // replacement with an ad-hoc release must not silently discard this pin.
+    static func rememberInstalledIdentity(_ url: URL) {
+        if let value = try? fingerprint(url) {
+            UserDefaults.standard.set(value, forKey: preferenceKey)
+        }
+    }
+
+    static var rememberedFingerprint: String? {
+        guard let value = UserDefaults.standard.string(forKey: preferenceKey),
+              value.utf8.count == 40,
+              value.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) }) else { return nil }
+        return value
+    }
+
+    static func forgetRememberedIdentity() {
+        UserDefaults.standard.removeObject(forKey: preferenceKey)
+    }
 
     private static func staticCode(_ url: URL) throws -> SecStaticCode {
         var code: SecStaticCode?
@@ -50,5 +70,20 @@ enum LocalSigning {
         }
         // Mutual satisfaction plus the exact leaf certificate prevents
         // an ad-hoc fallback or a silent change to a different local identity.
+    }
+
+    /// A previously pinned local identity can be restored after a manual
+    /// ad-hoc install. Its certificate is the anchor, not the old cdhash.
+    static func verifyRestoration(replacement: URL, fingerprint: String) throws {
+        guard try self.fingerprint(replacement) == fingerprint else {
+            throw RuleError.invalid("The replacement does not match the remembered Maccer signing identity.")
+        }
+        let code = try staticCode(replacement)
+        var requirement: SecRequirement?
+        let expression = "identifier \"com.websterwh.maccer\" and certificate leaf = H\"\(fingerprint.lowercased())\""
+        guard SecRequirementCreateWithString(expression as CFString, SecCSFlags(), &requirement) == errSecSuccess,
+              let requirement, SecStaticCodeCheckValidity(code, SecCSFlags(), requirement) == errSecSuccess else {
+            throw RuleError.invalid("Could not verify the restored Maccer signing requirement.")
+        }
     }
 }
