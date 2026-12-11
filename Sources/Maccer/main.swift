@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import ApplicationServices
 import CoreGraphics
 import ServiceManagement
@@ -20,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let permissionHelp = NSMenuItem(title: "Permission status…", action: #selector(showPermissionHelp), keyEquivalent: "")
     private let permission = NSMenuItem(title: "Request Accessibility Permission", action: #selector(requestPermission), keyEquivalent: "")
     private let retry = NSMenuItem(title: "Retry Event Tap", action: #selector(retryTap), keyEquivalent: "")
+    private let externalModeItem = NSMenuItem(title: "Use external HID remapper…", action: #selector(toggleExternalMode), keyEquivalent: "")
+    private var externalMode: Bool { defaults.bool(forKey: "externalHIDMode") }
     private let defaults = UserDefaults.standard
     private var statusItem: NSStatusItem!
     private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -62,6 +65,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         enabled.target = self
         menu.addItem(enabled)
+        let backend = NSMenuItem(title: "Input backend", action: nil, keyEquivalent: "")
+        let backendMenu = NSMenu(title: "Input backend")
+        backendMenu.autoenablesItems = false
+        externalModeItem.target = self
+        backendMenu.addItem(externalModeItem)
+        add("Export enabled rules for Karabiner…", #selector(exportKarabiner), to: backendMenu)
+        backend.submenu = backendMenu
+        menu.addItem(backend)
         scopeMenu.autoenablesItems = false
         scopeItem.submenu = scopeMenu
         menu.addItem(scopeItem)
@@ -99,7 +110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceActivated(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         checkPermissions()
-        if !AXIsProcessTrusted() && !tap.isRunning { requestPermission() }
+        if !externalMode && !AXIsProcessTrusted() && !tap.isRunning { requestPermission() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -131,6 +142,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func checkPermissions() {
         guard statusItem != nil else { return }
+        if externalMode {
+            if tap.isRunning { tap.stop() }
+            permissionRetry?.invalidate(); permissionRetry = nil
+            permissionAttempts = 0
+            refreshMenu()
+            return
+        }
         let ax = AXIsProcessTrusted()
         if !ax && tap.isRunning { tap.stop() }
         if ax && !tap.isRunning { _ = tap.start() }
@@ -156,7 +174,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let ax = AXIsProcessTrusted()
         let listen = CGPreflightListenEventAccess()
         let post = CGPreflightPostEventAccess()
-        if !tap.isRunning {
+        if externalMode {
+            status.title = "External HID remapper selected — Maccer tap stopped"
+        } else if !tap.isRunning {
             status.title = !ax ? "Accessibility permission required" : !listen ? "Input Monitoring permission required" : !post ? "Event posting permission required" : "Event tap unavailable — retry"
         } else {
             if !post {
@@ -165,32 +185,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 status.title = "Remapping paused"
             } else if !tap.scope.systemWide && selectedApps.isEmpty && !ruleStore.rules.contains(where: \.enabled) {
                 status.title = "Choose applications to enable remapping"
+            } else if IsSecureEventInputEnabled() {
+                status.title = "Secure Input — keyboard remaps may be unavailable"
             } else {
                 status.title = "Remapping active"
             }
         }
         enabled.title = tap.enabled ? "Pause remapping" : "Resume remapping"
         enabled.state = .off
+        enabled.isEnabled = !externalMode
+        scopeItem.isEnabled = !externalMode
+        externalModeItem.title = externalMode ? "Return to native Maccer…" : "Use external HID remapper…"
+        externalModeItem.state = externalMode ? .on : .off
         scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
         rebuildScopeMenu()
-        permission.isHidden = ax
-        inputPermission.isHidden = listen
-        postPermission.isHidden = post
+        permission.isHidden = externalMode || ax
+        inputPermission.isHidden = externalMode || listen
+        postPermission.isHidden = externalMode || post
         permissionHelp.isHidden = false
-        retry.isHidden = tap.isRunning
+        retry.isHidden = externalMode || tap.isRunning
         let nativeStatus = SMAppService.mainApp.status
         login.state = fallbackLoginEnabled || nativeStatus == .enabled ? .on : (nativeStatus == .requiresApproval ? .mixed : .off)
         login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
         login.isEnabled = true
         loginSettings.isHidden = nativeStatus != .requiresApproval
-        let needsAttention = !tap.isRunning || !ax || !post || !listen
+        let needsAttention = !externalMode && (!tap.isRunning || !ax || !post || !listen || IsSecureEventInputEnabled())
         let symbol = needsAttention ? "exclamationmark.triangle" : "cursorarrow.click"
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Maccer: " + status.title)
         statusItem.button?.image?.isTemplate = true
         statusItem.button?.toolTip = "Maccer: " + status.title
     }
 
+    @objc private func toggleExternalMode() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            if self.externalMode {
+                alert.messageText = "Return to the native Maccer backend?"
+                alert.informativeText = "Disable overlapping Karabiner or other external remaps first. Maccer does not change external profiles. Returning to native mode restores Maccer's own remapping preference."
+                alert.addButton(withTitle: "External remaps disabled — return")
+            } else {
+                alert.messageText = "Use an existing hardware remapper?"
+                alert.informativeText = "Maccer will stop its event tap completely, including after restart, to avoid duplicate remaps. Use your existing Karabiner profile for hardware-level remapping. Maccer rule edits will not automatically change that profile; export rules to review in Karabiner. No new driver or service is installed. The external remapper remains independent when Maccer quits."
+                alert.addButton(withTitle: "Stop Maccer and use external remapper")
+            }
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let next = !self.externalMode
+            if next { self.tap.stop() }
+            self.defaults.set(next, forKey: "externalHIDMode")
+            self.checkPermissions()
+        }
+    }
+
+    @objc private func exportKarabiner() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            do {
+                let result = try KarabinerExporter.encode(self.ruleStore.rules, scope: self.tap.scope)
+                let review = NSAlert()
+                review.messageText = "Export rules for external hardware remapping?"
+                review.informativeText = "This creates a Karabiner complex-modifications JSON asset. Review and import it in Karabiner yourself; it does not modify or activate any existing profile. Shell actions are included as configured. Backend behavior can differ."
+                if !result.omitted.isEmpty {
+                    review.informativeText += "\n\nOmitted for safety or incompatibility (\(result.omitted.count)):\n" + result.omitted.joined(separator: "\n")
+                }
+                review.addButton(withTitle: "Save JSON")
+                review.addButton(withTitle: "Cancel")
+                guard review.runModal() == .alertFirstButtonReturn else { return }
+                let panel = NSSavePanel()
+                panel.title = "Export Karabiner rules"
+                panel.nameFieldStringValue = "maccer-hardware.json"
+                panel.allowedContentTypes = [.json]
+                guard panel.runModal() == .OK, let url = panel.url else { return }
+                try result.data.write(to: url, options: .atomic)
+            } catch {
+                let alert = NSAlert(error: error)
+                alert.runModal()
+            }
+        }
+    }
+
     @objc private func toggleEnabled() {
+        guard !externalMode else { return }
         tap.enabled.toggle()
         defaults.set(tap.enabled, forKey: "enabled")
         refreshMenu()
@@ -326,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func retryTap() {
+        guard !externalMode else { return }
         permissionAttempts = 0
         if !AXIsProcessTrusted() { requestPermission(); return }
         if !tap.isRunning { _ = tap.start() }
@@ -342,7 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let post = CGPreflightPostEventAccess()
         let running = tap.isRunning
         let alert = NSAlert()
-        alert.messageText = running && ax && listen && post ? "Maccer permissions granted" : "Maccer permission status — attention needed"
+        alert.messageText = externalMode ? "External HID remapper selected" : running && ax && listen && post ? "Maccer permissions granted" : "Maccer permission status — attention needed"
         var detail = """
         Accessibility: \(ax ? "Granted" : "Not granted")
         Input Monitoring: \(listen ? "Granted" : "Not granted")
@@ -351,7 +430,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         Installed copy: \(Bundle.main.bundlePath)
         """
-        if !listen || !ax || !post || !running {
+        if externalMode {
+            detail += "\n\nMaccer's event tap is intentionally stopped. Your external remapper manages its own permissions."
+        } else if !listen || !ax || !post || !running {
             detail += "\n\nNo macOS prompt does not mean permission was granted. Open the appropriate Privacy & Security pane, verify the entry for this installed copy, and enable it. If an old entry is enabled but access remains denied, remove just that entry and add the installed app again. Quit and reopen Maccer afterward. Maccer cannot authorize itself."
         }
         alert.informativeText = detail

@@ -98,3 +98,12 @@ This feature is opt-in by signing the installed copy. It never edits TCC, create
 Update checks bypass local HTTP caches. If the public REST API fails, Maccer resolves the official GitHub latest-release page to a validated stable tag instead. Checksum, ZIP, signature and local signing continuity checks still apply. Errors identify the request stage and HTTP status; the fallback does not bypass release validation.
 
 Permission status is always available in the menu and distinguishes Accessibility, Input Monitoring, event posting and a running keyboard event tap. A warning icon indicates incomplete authorization. If the Input Monitoring request does not grant access, Maccer displays the actual status and links to the privacy panes.
+
+
+## Hardware compatibility (optional)
+
+Native Maccer remains the default, driverless Core Graphics remapper. macOS Secure Input can prevent its keyboard event tap from receiving shortcuts, including in password fields. Maccer does not disable Secure Input or attempt to read protected input.
+
+If you already use an approved external HID remapper such as Karabiner-Elements, choose **Input backend → Use external HID remapper…**. Maccer stops its own event tap entirely and remembers this choice across restarts. Use your existing external profile; Maccer does not start services, seize devices, install drivers, or change external profiles. Native rule edits are not automatically synchronized. Before returning to native Maccer, disable overlapping external remaps.
+
+**Export enabled rules for Karabiner…** saves an optional complex-modifications asset for manual review and import. Rules using the native editable-field safety check are omitted and listed explicitly rather than weakening their safeguards. Shell commands are included as configured; review before enabling. This is interoperability with an existing hardware remapper, not an independent Maccer HID implementation.
