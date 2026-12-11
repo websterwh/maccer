@@ -19,11 +19,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionAttempts = 0
     private let permissionSectionStart = NSMenuItem.separator()
     private let permissionSectionEnd = NSMenuItem.separator()
-    private let inputPermission = NSMenuItem(title: "Open Input Monitoring settings…", action: #selector(requestInputPermission), keyEquivalent: "")
     private let permissionHelp = NSMenuItem(title: "Permissions", action: nil, keyEquivalent: "")
     private let permissionMenu = NSMenu(title: "Permissions")
-    private let permission = NSMenuItem(title: "Open Accessibility settings…", action: #selector(requestPermission), keyEquivalent: "")
     private let retry = NSMenuItem(title: "Retry Event Tap", action: #selector(retryTap), keyEquivalent: "")
+    private var menuTracking = false
     private let externalModeItem = NSMenuItem(title: "Use external HID remapper…", action: #selector(toggleExternalMode), keyEquivalent: "")
     private var externalMode: Bool { defaults.bool(forKey: "externalHIDMode") }
     private let defaults = UserDefaults.standard
@@ -52,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch { NSApplication.shared.terminate(nil); return }
         defaults.register(defaults: ["enabled": true, "systemWide": false, "automaticUpdateChecks": true, "automaticUpdateInstall": false])
         tap.enabled = defaults.bool(forKey: "enabled")
+        tap.onInterrupted = { [weak self] in self?.checkPermissions() }
         tap.rules = ruleStore.rules
         ruleStore.onChange = { [weak self] rules in self?.tap.rules = rules; self?.refreshMenu() }
         selectedApps = defaults.dictionary(forKey: "selectedApps") as? [String: String] ?? [:]
@@ -86,15 +86,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         add("Settings…", #selector(showSettings), to: menu, key: ",")
         menu.addItem(permissionSectionStart)
-        permission.target = self
         retry.target = self
-        menu.addItem(permission)
-        inputPermission.target = self
-        menu.addItem(inputPermission)
         permissionMenu.autoenablesItems = false
         permissionHelp.submenu = permissionMenu
         menu.addItem(permissionHelp)
-        menu.addItem(retry)
         menu.addItem(permissionSectionEnd)
         let updatesItem = NSMenuItem(title: "Updates", action: nil, keyEquivalent: "")
         let updatesMenu = NSMenu(title: "Updates")
@@ -174,7 +169,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item)
     }
 
-    func menuWillOpen(_ menu: NSMenu) { checkPermissions() }
+    func menuWillOpen(_ menu: NSMenu) {
+        checkPermissions()
+        menuTracking = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuTracking = false
+        DispatchQueue.main.async { [weak self] in self?.checkPermissions() }
+    }
 
     @objc private func workspaceActivated(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
@@ -185,16 +188,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func checkPermissions() {
         guard statusItem != nil else { return }
-        if externalMode {
+        if externalMode || !tap.enabled || tap.interrupted {
             if tap.isRunning { tap.stop() }
             permissionRetry?.invalidate(); permissionRetry = nil
             permissionAttempts = 0
             refreshMenu()
             return
         }
-        let ax = AXIsProcessTrusted()
-        if !ax && tap.isRunning { tap.stop() }
-        if ax && !tap.isRunning { _ = tap.start() }
+        let readiness = RemappingReadiness(accessibility: AXIsProcessTrusted(),
+                                            listening: CGPreflightListenEventAccess(),
+                                            posting: CGPreflightPostEventAccess())
+        if !readiness.authorized && tap.isRunning { tap.stop() }
+        if readiness.authorized && !tap.isRunning { _ = tap.start() }
         refreshMenu()
         if tap.isRunning {
             permissionRetry?.invalidate(); permissionRetry = nil
@@ -214,11 +219,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshMenu() {
+        // Rebuilding submenus while the menu is tracking can invalidate the
+        // user's current click or selected item.
+        guard !menuTracking else { return }
         let ax = AXIsProcessTrusted()
         let listen = CGPreflightListenEventAccess()
         let post = CGPreflightPostEventAccess()
         if externalMode {
             status.title = "External HID remapper selected — Maccer tap stopped"
+        } else if !tap.enabled {
+            status.title = "Remapping paused"
+        } else if tap.interrupted {
+            status.title = "Remapping stopped — retry in Permissions"
         } else if !tap.isRunning {
             status.title = !ax ? "Accessibility permission required" : !listen ? "Input Monitoring permission required" : !post ? "Event posting permission required" : "Event tap unavailable — retry"
         } else {
@@ -242,20 +254,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         externalModeItem.state = externalMode ? .on : .off
         scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
         rebuildScopeMenu()
-        permission.isHidden = externalMode || (ax && post)
-        inputPermission.isHidden = externalMode || listen
         permissionHelp.isHidden = externalMode
-        retry.isHidden = externalMode || tap.isRunning
         permissionSectionStart.isHidden = externalMode
         permissionSectionEnd.isHidden = externalMode
-        permissionHelp.title = ax && listen && post && tap.isRunning ? "Permissions — Granted" : "Permissions — Attention needed"
+        permissionHelp.title = ax && listen && post ? "Permissions — Granted" : "Permissions — Attention needed"
         rebuildPermissionMenu(ax: ax, listen: listen, post: post)
         let nativeStatus = SMAppService.mainApp.status
         login.state = fallbackLoginEnabled || nativeStatus == .enabled ? .on : (nativeStatus == .requiresApproval ? .mixed : .off)
         login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
         login.isEnabled = true
         loginSettings.isHidden = nativeStatus != .requiresApproval
-        let needsAttention = !externalMode && (!tap.isRunning || !ax || !post || !listen || IsSecureEventInputEnabled())
+        let needsAttention = !externalMode && (!ax || !post || !listen || (tap.enabled && (!tap.isRunning || IsSecureEventInputEnabled())))
         let symbol = needsAttention ? "exclamationmark.triangle" : "cursorarrow.click"
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Maccer: " + status.title)
         statusItem.button?.image?.isTemplate = true
@@ -266,17 +275,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionMenu.removeAllItems()
         for (name, granted) in [
             ("Accessibility", ax), ("Input Monitoring", listen),
-            ("Event posting", post), ("Event tap running", tap.isRunning)
+            ("Event posting", post)
         ] {
             let row = NSMenuItem(title: name + (granted ? ": Granted" : ": Not available"), action: nil, keyEquivalent: "")
             row.state = granted ? .on : .off
             row.isEnabled = false
             permissionMenu.addItem(row)
         }
+        let tapRow = NSMenuItem(title: tap.isRunning ? "Event tap: Running" : !tap.enabled ? "Event tap: Paused" : "Event tap: Stopped", action: nil, keyEquivalent: "")
+        tapRow.isEnabled = false
+        permissionMenu.addItem(tapRow)
         permissionMenu.addItem(.separator())
         add("Accessibility settings…", #selector(requestPermission), to: permissionMenu)
         add("Input Monitoring settings…", #selector(requestInputPermission), to: permissionMenu)
-        if !ax || !listen || !post || !tap.isRunning {
+        if tap.enabled && !tap.isRunning {
+            permissionMenu.addItem(retry)
+        }
+        if !ax || !listen || !post {
             let hint = NSMenuItem(title: "If already enabled, remove and re-add Maccer", action: nil, keyEquivalent: "")
             hint.isEnabled = false
             permissionMenu.addItem(hint)
@@ -337,8 +352,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleEnabled() {
         guard !externalMode else { return }
         tap.enabled.toggle()
+        if tap.enabled { tap.clearInterruption() }
         defaults.set(tap.enabled, forKey: "enabled")
-        refreshMenu()
+        checkPermissions()
     }
 
     private func updateScope() {
@@ -460,10 +476,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func retryTap() {
-        guard !externalMode else { return }
+        guard !externalMode && tap.enabled else { return }
         permissionAttempts = 0
-        if !AXIsProcessTrusted() { requestPermission(); return }
-        if !tap.isRunning { _ = tap.start() }
+        tap.clearInterruption()
         checkPermissions()
     }
 

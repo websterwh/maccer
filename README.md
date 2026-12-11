@@ -63,7 +63,7 @@ Disable overlapping Karabiner complex modifications (quitting its settings windo
 
 ### Pause, quit, and keyboard testing
 
-Pause remapping prevents new remaps while finishing any previously mapped key release. Closing Settings leaves the menu-bar app running; Quit Maccer terminates it and releases the event tap. A per-user instance lock prevents duplicate copies of this version from processing the same input. Maccer cannot change shortcuts already transformed by the keyboard, macOS modifier settings or another remapper. Shell actions use the user's home directory and include common MacPorts/Homebrew binary directories in PATH; stdout and stderr are discarded to protect privacy. Finder's editable controls are excluded more conservatively.
+Pause remapping releases the event tap and clears pending remap state. Closing Settings leaves the menu-bar app running; Quit Maccer terminates it and releases the event tap. A per-user instance lock prevents duplicate copies of this version from processing the same input. Maccer cannot change shortcuts already transformed by the keyboard, macOS modifier settings or another remapper. Shell actions use the user's home directory and include common MacPorts/Homebrew binary directories in PATH; stdout and stderr are discarded to protect privacy. Finder's editable controls are excluded more conservatively.
 
 ## Releases and updates
 
@@ -97,7 +97,7 @@ This feature is opt-in by signing the installed copy. It never edits TCC, create
 
 Update checks bypass local HTTP caches. Maccer resolves the official GitHub latest-release page to a validated stable tag before using the anonymous REST API quota. Checksum, ZIP, signature and local signing continuity checks still apply. Errors identify the request stage and HTTP status; the fallback does not bypass release validation.
 
-Permission status and repair links are grouped between separators in the menu. The Permissions submenu distinguishes Accessibility, Input Monitoring, event posting and a running event tap. Maccer does not display its own permission dialogs or automatically open System Settings. The repair actions open the appropriate macOS privacy pane after the menu closes. macOS may still require consent.
+Permission status, repair links and retry are grouped in a single Permissions submenu between separators. Maccer starts its event tap only after Accessibility, Input Monitoring and event-posting preflights all succeed. It does not remap System Settings or system authorization applications. If macOS disables the event tap, Maccer stops instead of automatically re-enabling it; use Retry Event Tap or pause/resume to restart it. Maccer does not display its own permission dialogs or automatically open System Settings. The repair actions open the appropriate macOS privacy pane after the menu closes. macOS may still require consent.
 
 Maccer remembers the fingerprint of an already opted-in, validated local signing identity. If a manually installed ad-hoc copy replaced it, subsequent verified ad-hoc updates restore that exact identity instead of silently abandoning it. The Updates status shows whether local signing is active. If intentionally switching to ad-hoc signing, use the Forget remembered local signing identity action in Updates when available. The manually replaced copy itself may need reauthorization until the original identity is restored.
 

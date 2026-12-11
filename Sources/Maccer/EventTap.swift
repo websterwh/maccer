@@ -10,17 +10,15 @@ final class EventTap {
         didSet {
             guard oldValue != enabled else { return }
             if !enabled {
-                // Forward a deferred physical modifier before disabling its rule.
-                for candidate in taps.values {
-                    if let pending = candidate.pending { emit(pending, proxy: nil) }
-                }
-                taps.removeAll()
-                remapper.reset()
+                stop()
                 variables.removeAll()
-                // Complete already remapped key-up events only; no new rules run.
             }
         }
     }
+    private(set) var interrupted = false
+    var onInterrupted: (() -> Void)?
+
+    func clearInterruption() { interrupted = false }
     var scope = ApplicationScope(systemWide: false, identifiers: [])
     var rules: [RemapRule] = [] {
         didSet {
@@ -52,7 +50,10 @@ final class EventTap {
     @discardableResult
     func start() -> Bool {
         if isRunning { return true }
-        guard AXIsProcessTrusted() else { return false }
+        let readiness = RemappingReadiness(accessibility: AXIsProcessTrusted(),
+                                            listening: CGPreflightListenEventAccess(),
+                                            posting: CGPreflightPostEventAccess())
+        guard readiness.mayRun(enabled: enabled, external: false, interrupted: interrupted) else { return false }
         stop()
         let events: [CGEventType] = [.keyDown, .keyUp, .flagsChanged,
             .leftMouseDown, .leftMouseUp, .leftMouseDragged,
@@ -116,15 +117,21 @@ final class EventTap {
         // Release only output keys/buttons still held, and restore real flags.
         let physicalFlags = CGEventSource.flagsState(.hidSystemState).rawValue
         physicalFnDown = physicalFlags & Modifiers.fn != 0
-        for item in held.values {
+        let mayPost = CGPreflightPostEventAccess()
+        for item in held.values where mayPost {
             if let s = item.output, let original = CGEvent(source: syntheticSource),
                let release = makeEvent(s, phase: .up, original: original) {
                 if s.kind == "key" { release.flags = CGEventFlags(rawValue: physicalFlags) }
                 emit(release, proxy: nil)
             }
         }
-        for candidate in taps.values {
-            if let pending = candidate.pending { emit(pending, proxy: nil) }
+        // A deferred modifier may have been physically released while the
+        // tap was unavailable. Never replay an obsolete modifier-down.
+        for (code, candidate) in taps where mayPost {
+            if let pending = candidate.pending,
+               CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code)) {
+                emit(pending, proxy: nil)
+            }
         }
         held.removeAll()
         taps.removeAll()
@@ -348,6 +355,12 @@ final class EventTap {
         taps.removeAll()
     }
 
+    private func excludesRemapping(_ app: NSRunningApplication?) -> Bool {
+        guard let id = app?.bundleIdentifier else { return true }
+        return id == Bundle.main.bundleIdentifier || id == "com.apple.systempreferences" ||
+            id == "com.apple.SecurityAgent" || id == "com.apple.loginwindow"
+    }
+
     private func handleModifier(_ event: CGEvent, app: NSRunningApplication?, proxy: CGEventTapProxy?) -> CGEvent? {
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags.rawValue
@@ -359,7 +372,7 @@ final class EventTap {
         }
         if isDown {
             flushTaps(proxy)
-            if enabled, app?.bundleIdentifier != Bundle.main.bundleIdentifier,
+            if enabled, !excludesRemapping(app),
                let rule = match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app),
                !rule.alone.isEmpty {
                 let pending = rule.actions.first?.lazy == true ? event.copy() : nil
@@ -392,10 +405,17 @@ final class EventTap {
 
     private func process(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            resetState()
-            if let port { CGEvent.tapEnable(tap: port, enable: true) }
+            // Do not repeatedly re-enable a tap the OS disabled. Let physical
+            // input through and allow an explicit retry from the menu.
+            interrupted = true
+            if let port { CGEvent.tapEnable(tap: port, enable: false) }
+            DispatchQueue.main.async { [weak self] in
+                self?.stop()
+                self?.onInterrupted?()
+            }
             return event
         }
+        if interrupted { return event }
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
         if type == .flagsChanged {
             if event.getIntegerValueField(.keyboardEventKeycode) == 63 {
@@ -409,7 +429,15 @@ final class EventTap {
         if type == .scrollWheel { flushTaps(proxy); return event }
         guard let (stroke, phase) = input(type, event) else { return event }
         let key = Stroke(kind: stroke.kind, code: stroke.code)
-        if phase == .down { flushTaps(proxy) }
+        if phase == .down {
+            flushTaps(proxy)
+            // A mouse-down starts a new gesture, not keyboard autorepeat.
+            // Do not reuse stale click state if an earlier mouse-up was lost.
+            if stroke.kind == "mouse" {
+                held.removeValue(forKey: key)
+                if stroke.code == 0 { remapper.reset() }
+            }
+        }
         if let prior = held[key] {
             if phase == .up { held.removeValue(forKey: key) }
             if phase == .down && !prior.repeats { return nil }
@@ -436,8 +464,8 @@ final class EventTap {
             return event
         }
         let app = NSWorkspace.shared.frontmostApplication
-        // Never remap the editor itself; the shortcut recorder receives real input.
-        if app?.bundleIdentifier == Bundle.main.bundleIdentifier {
+        // Keep the editor and macOS permission/authorization UI usable.
+        if excludesRemapping(app) {
             return event
         }
         if let rule = match(stroke, app: app) {
