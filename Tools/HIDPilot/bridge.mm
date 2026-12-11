@@ -11,6 +11,11 @@
 #include <memory>
 #include <thread>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <pwd.h>
+#include <libproc.h>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 
@@ -120,6 +125,46 @@ bool gui_console_authorized() {
     if (!sudo_uid || uid == 0 || std::to_string(uid) != sudo_uid) return false;
     return NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.length > 0;
 }
+struct BackendLease {
+    int fd = -1;
+    bool acquire() {
+        uid_t uid = 0;
+        CFStringRef user = SCDynamicStoreCopyConsoleUser(nullptr, &uid, nullptr);
+        if (!user) return false;
+        CFRelease(user);
+        if (uid == 0) return false;
+        auto *account = getpwuid(uid);
+        if (!account || !account->pw_dir) return false;
+        const auto path = std::string(account->pw_dir) + "/Library/Application Support/Maccer/backend.lock";
+        fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat info {};
+        if (fstat(fd, &info) != 0 || info.st_uid != uid || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+            flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            close(fd); fd = -1; return false;
+        }
+        return true;
+    }
+    ~BackendLease() { if (fd >= 0) close(fd); }
+};
+
+bool karabiner_core_present() {
+    // Core-Service is a privileged HID owner, not necessarily a CGEventTap
+    // client. Its presence is not proof of active remapping, but the pilot
+    // refuses to seize devices until that potential owner has stopped.
+    const int bytes = proc_listpids(PROC_ALL_PIDS, 0, nullptr, 0);
+    if (bytes <= 0) return true;
+    std::vector<pid_t> pids(static_cast<size_t>(bytes / sizeof(pid_t)) + 64);
+    const int count = proc_listpids(PROC_ALL_PIDS, 0, pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
+    if (count <= 0) return true;
+    for (int i = 0; i < count / static_cast<int>(sizeof(pid_t)); ++i) {
+        if (pids[i] <= 0) continue;
+        char path[PROC_PIDPATHINFO_MAXSIZE] = {};
+        if (proc_pidpath(pids[i], path, sizeof(path)) <= 0) continue;
+        if (std::filesystem::path(path).filename() == "Karabiner-Core-Service") return true;
+    }
+    return false;
+}
 bool other_remapper_active() {
     // Never run this preview alongside the native Maccer event tap.
     // Karabiner's main process may be privileged; an exclusive open still
@@ -187,7 +232,8 @@ int maccer_hid_run(uint64_t wanted, void *context, MaccerHIDInput input) {
             std::fprintf(stderr, "The preview requires explicit administrator approval in the active graphical session.\n");
             return 3;
         }
-        if (!wanted || !input || other_remapper_active()) {
+        BackendLease lease;
+        if (!wanted || !input || !lease.acquire() || other_remapper_active() || karabiner_core_present()) {
             std::fprintf(stderr, "Stop overlapping remappers first. No keyboard was seized.\n");
             return 4;
         }

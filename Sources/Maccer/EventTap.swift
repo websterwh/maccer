@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import MaccerCore
 
@@ -17,6 +18,7 @@ final class EventTap {
     }
     private(set) var interrupted = false
     var onInterrupted: (() -> Void)?
+    var menuTracking = false
 
     func clearInterruption() { interrupted = false }
     var scope = ApplicationScope(systemWide: false, identifiers: [])
@@ -30,6 +32,7 @@ final class EventTap {
     private var index: [Stroke: [CompiledRule]] = [:]
     private var variables: [String: String] = [:]
     private var port: CFMachPort?
+    private let backendLock = HIDBackendLock()
     private var source: CFRunLoopSource?
     private var remapper = ClickRemapper()
     private var physicalFnDown = false
@@ -53,8 +56,12 @@ final class EventTap {
         let readiness = RemappingReadiness(accessibility: AXIsProcessTrusted(),
                                             listening: CGPreflightListenEventAccess(),
                                             posting: CGPreflightPostEventAccess())
-        guard readiness.mayRun(enabled: enabled, external: false, interrupted: interrupted) else { return false }
+        guard readiness.mayRun(enabled: enabled, external: false, interrupted: interrupted),
+              canActivate else { return false }
         stop()
+        guard backendLock.acquire() else { return false }
+        var started = false
+        defer { if !started { backendLock.release() } }
         let events: [CGEventType] = [.keyDown, .keyUp, .flagsChanged,
             .leftMouseDown, .leftMouseUp, .leftMouseDragged,
             .rightMouseDown, .rightMouseUp, .rightMouseDragged,
@@ -79,12 +86,26 @@ final class EventTap {
         source = newSource
         CFRunLoopAddSource(CFRunLoopGetMain(), newSource, .commonModes)
         CGEvent.tapEnable(tap: newPort, enable: true)
-        let keyboardMask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
-        if let actual = installedMask(), actual & keyboardMask != keyboardMask {
+        guard let actual = installedMask(), actual & mask == mask else {
             stop()
             return false
         }
-        return isRunning
+        started = isRunning
+        return started
+    }
+
+    var canActivate: Bool {
+        let flags = CGEventSource.flagsState(.hidSystemState).rawValue
+        let buttons = (0...4).contains { index in
+            guard let button = CGMouseButton(rawValue: UInt32(index)) else { return false }
+            return CGEventSource.buttonState(.hidSystemState, button: button)
+        }
+        let keys = (0...127).contains { code in
+            code != 57 && CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code))
+        }
+        return InputSafety.mayActivate(bundle: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                                       modifiers: flags, buttonDown: buttons, keyDown: keys,
+                                       secureInput: IsSecureEventInputEnabled(), menuTracking: menuTracking)
     }
 
     /// macOS may remove unauthorized events from the requested mask.
@@ -111,6 +132,7 @@ final class EventTap {
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         source = nil; port = nil
         resetState()
+        backendLock.release()
     }
 
     private func resetState() {
@@ -118,12 +140,8 @@ final class EventTap {
         let physicalFlags = CGEventSource.flagsState(.hidSystemState).rawValue
         physicalFnDown = physicalFlags & Modifiers.fn != 0
         let mayPost = CGPreflightPostEventAccess()
-        for item in held.values where mayPost {
-            if let s = item.output, let original = CGEvent(source: syntheticSource),
-               let release = makeEvent(s, phase: .up, original: original) {
-                if s.kind == "key" { release.flags = CGEventFlags(rawValue: physicalFlags) }
-                emit(release, proxy: nil)
-            }
+        for (input, item) in held where mayPost {
+            releaseChangedOutput(input: input, item: item, physicalFlags: physicalFlags)
         }
         // A deferred modifier may have been physically released while the
         // tap was unavailable. Never replay an obsolete modifier-down.
@@ -136,6 +154,15 @@ final class EventTap {
         held.removeAll()
         taps.removeAll()
         remapper.reset()
+        variables.removeAll()
+    }
+
+    private func releaseChangedOutput(input: Stroke, item: Held, physicalFlags: UInt64) {
+        guard let output = item.output, InputSafety.needsSyntheticRelease(input: input, output: output),
+              let original = CGEvent(source: nil),
+              let release = makeEvent(output, phase: .up, original: original) else { return }
+        release.flags = CGEventFlags(rawValue: physicalFlags)
+        emit(release, proxy: nil)
     }
 
     private func logicalFlags(_ event: CGEvent) -> UInt64 {
@@ -173,19 +200,21 @@ final class EventTap {
         case "accessibility.focused_ui_element.role_string":
             guard let app else { return "0" }
             let ax = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(ax, 0.05)
+            AXUIElementSetMessagingTimeout(ax, 0.015)
             var focused: CFTypeRef?
             guard AXUIElementCopyAttributeValue(ax, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
                   let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return "0" }
             let element = unsafeBitCast(focused, to: AXUIElement.self)
-            AXUIElementSetMessagingTimeout(element, 0.05)
+            AXUIElementSetMessagingTimeout(element, 0.015)
             var role: CFTypeRef?
             guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else { return "0" }
             let roleName = role as? String ?? "0"
             // Some editable controls report AXComboBox, or a non-text role
             // with a writable selected-text attribute. Fail closed for file actions.
             var settable: DarwinBoolean = false
-            if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue {
+            let settableResult = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable)
+            if settableResult == .cannotComplete || settableResult == .invalidUIElement { return "0" }
+            if settableResult == .success && settable.boolValue {
                 return "AXTextEditable"
             }
             if roleName == "AXComboBox" || roleName == "AXSearchField" { return "AXTextEditable" }
@@ -279,7 +308,13 @@ final class EventTap {
         } else {
             mapped = replacement(output, input: input, phase: phase, event: event)
         }
-        guard let replacement = mapped else { return nil }
+        guard let replacement = mapped else {
+            // An intentionally swallowed drag for a keyboard action is the
+            // only expected nil here; allocation failure must pass input.
+            if phase == .drag && output.kind == "key" { return nil }
+            interrupt()
+            return event
+        }
         guard output.kind == "key", phase != .drag else { return replacement }
         let target = ModifierTransition.normalized(output.modifiers | (output.sides ?? 0) | (originalFlags & ~(Modifiers.all | Modifiers.sideMask)), preferring: originalFlags)
         replacement.flags = CGEventFlags(rawValue: KeyboardEventFlags.encoded(target, keyCode: output.code))
@@ -356,9 +391,7 @@ final class EventTap {
     }
 
     private func excludesRemapping(_ app: NSRunningApplication?) -> Bool {
-        guard let id = app?.bundleIdentifier else { return true }
-        return id == Bundle.main.bundleIdentifier || id == "com.apple.systempreferences" ||
-            id == "com.apple.SecurityAgent" || id == "com.apple.loginwindow"
+        menuTracking || InputSafety.excludedApplication(app?.bundleIdentifier)
     }
 
     private func handleModifier(_ event: CGEvent, app: NSRunningApplication?, proxy: CGEventTapProxy?) -> CGEvent? {
@@ -403,16 +436,22 @@ final class EventTap {
         return event
     }
 
+    private func interrupt() {
+        guard !interrupted else { return }
+        interrupted = true
+        if let port { CGEvent.tapEnable(tap: port, enable: false) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.interrupted else { return }
+            self.stop()
+            self.onInterrupted?()
+        }
+    }
+
     private func process(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             // Do not repeatedly re-enable a tap the OS disabled. Let physical
             // input through and allow an explicit retry from the menu.
-            interrupted = true
-            if let port { CGEvent.tapEnable(tap: port, enable: false) }
-            DispatchQueue.main.async { [weak self] in
-                self?.stop()
-                self?.onInterrupted?()
-            }
+            interrupt()
             return event
         }
         if interrupted { return event }
@@ -433,8 +472,12 @@ final class EventTap {
             flushTaps(proxy)
             // A mouse-down starts a new gesture, not keyboard autorepeat.
             // Do not reuse stale click state if an earlier mouse-up was lost.
+            if stroke.kind == "mouse" || event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                if let stale = held.removeValue(forKey: key), CGPreflightPostEventAccess() {
+                    releaseChangedOutput(input: key, item: stale, physicalFlags: logicalFlags(event))
+                }
+            }
             if stroke.kind == "mouse" {
-                held.removeValue(forKey: key)
                 if stroke.code == 0 { remapper.reset() }
             }
         }

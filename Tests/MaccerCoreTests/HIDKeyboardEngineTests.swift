@@ -77,4 +77,29 @@ final class HIDKeyboardEngineTests: XCTestCase {
         XCTAssertEqual(HIDKeyboardUsage.flags(0x11), Modifiers.control | 1 | 0x2000)
         XCTAssertEqual(HIDKeyboardUsage.bits(Modifiers.control, preferring: 0x10), 0x10)
     }
+
+    func testMultipleDeviceModifierOwnershipAndRemoval() {
+        var e = HIDKeyboardEngine(rules: [rule()])
+        XCTAssertEqual(e.process(usage: 224, down: true, context: browser, device: 1), [.init(modifiers: 1)])
+        XCTAssertTrue(e.process(usage: 224, down: true, context: browser, device: 2).isEmpty)
+        XCTAssertTrue(e.process(usage: 224, down: false, context: browser, device: 1).isEmpty)
+        XCTAssertEqual(e.process(usage: 4, down: true, context: browser, device: 1), [.init(modifiers: 8), .init(modifiers: 8, keys: [4])])
+        XCTAssertEqual(e.removeDevice(1), [.init(modifiers: 8), .init(modifiers: 1)])
+        XCTAssertEqual(e.removeDevice(2), [.init()])
+    }
+
+    func testIdenticalKeysOnDifferentDevices() {
+        var e = HIDKeyboardEngine(rules: [])
+        XCTAssertEqual(e.process(usage: 4, down: true, context: browser, device: 1), [.init(keys: [4])])
+        XCTAssertTrue(e.process(usage: 4, down: true, context: browser, device: 2).isEmpty)
+        XCTAssertTrue(e.removeDevice(1).isEmpty)
+        XCTAssertEqual(e.process(usage: 4, down: false, context: browser, device: 2), [.init()])
+    }
+
+    func testProtectedApplicationsUsePhysicalInput() {
+        var e = HIDKeyboardEngine(rules: [rule()])
+        let settings = HIDApplicationContext(bundle: "com.apple.systempreferences")
+        _ = e.process(usage: 224, down: true, context: settings)
+        XCTAssertEqual(e.process(usage: 4, down: true, context: settings), [.init(modifiers: 1, keys: [4])])
+    }
 }

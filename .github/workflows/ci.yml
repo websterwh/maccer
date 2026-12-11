@@ -59,7 +59,10 @@ jobs:
           rm dist/Maccer.zip
           ditto -c -k --sequesterRsrc --keepParent dist/Maccer.app dist/Maccer.zip
       - name: Verify architectures
-        run: lipo dist/Maccer.app/Contents/MacOS/Maccer -verify_arch arm64 x86_64
+        run: |
+          lipo dist/Maccer.app/Contents/MacOS/Maccer -verify_arch arm64 x86_64
+          lipo dist/Maccer.app/Contents/Helpers/MaccerHIDPilot -verify_arch arm64 x86_64
+          codesign --verify --deep --strict dist/Maccer.app
       - uses: actions/upload-artifact@v4
         with:
           name: Maccer-macOS-universal
