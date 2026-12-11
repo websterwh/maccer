@@ -17,6 +17,7 @@ final class EventTap {
         }
     }
     private(set) var interrupted = false
+    private var suspending = false
     var onInterrupted: (() -> Void)?
     var menuTracking = false
 
@@ -56,7 +57,7 @@ final class EventTap {
         let readiness = RemappingReadiness(accessibility: AXIsProcessTrusted(),
                                             listening: CGPreflightListenEventAccess(),
                                             posting: CGPreflightPostEventAccess())
-        guard readiness.mayRun(enabled: enabled, external: false, interrupted: interrupted),
+        guard !suspending, readiness.mayRun(enabled: enabled, external: false, interrupted: interrupted),
               canActivate else { return false }
         stop()
         guard backendLock.acquire() else { return false }
@@ -135,6 +136,50 @@ final class EventTap {
         backendLock.release()
     }
 
+    /// A disabled Mach port can be observed before its disable callback
+    /// arrives. Treat that as an interruption, not permission to restart it.
+    func reconcileDisabledTap() {
+        if port != nil && !isRunning && !suspending { interrupt() }
+    }
+
+    /// App changes cancel tap-alone actions. Replay only a deferred modifier
+    /// which is still physically down; never execute a shortcut in the new app.
+    func cancelDeferredModifiers() {
+        guard !taps.isEmpty else { return }
+        let mayPost = CGPreflightPostEventAccess()
+        for (code, candidate) in taps where mayPost && !IsSecureEventInputEnabled() {
+            if let pending = candidate.pending, CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code)) {
+                emit(pending, proxy: nil)
+            }
+        }
+        taps.removeAll()
+    }
+
+    private func suspendForProtectedInput() {
+        guard !suspending else { return }
+        suspending = true
+        if let port { CGEvent.tapEnable(tap: port, enable: false) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.stop()
+            self.suspending = false
+            self.onInterrupted?()
+        }
+    }
+
+    private func authorizeConsumption(startedAt: TimeInterval) -> Bool {
+        if IsSecureEventInputEnabled() {
+            suspendForProtectedInput()
+            return false
+        }
+        guard AXIsProcessTrusted(), CGPreflightListenEventAccess(), CGPreflightPostEventAccess(),
+              InputSafety.withinCallbackBudget(elapsed: ProcessInfo.processInfo.systemUptime - startedAt) else {
+            interrupt()
+            return false
+        }
+        return true
+    }
+
     private func resetState() {
         // Release only output keys/buttons still held, and restore real flags.
         let physicalFlags = CGEventSource.flagsState(.hidSystemState).rawValue
@@ -145,7 +190,7 @@ final class EventTap {
         }
         // A deferred modifier may have been physically released while the
         // tap was unavailable. Never replay an obsolete modifier-down.
-        for (code, candidate) in taps where mayPost {
+        for (code, candidate) in taps where mayPost && !IsSecureEventInputEnabled() {
             if let pending = candidate.pending,
                CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code)) {
                 emit(pending, proxy: nil)
@@ -213,7 +258,7 @@ final class EventTap {
             // with a writable selected-text attribute. Fail closed for file actions.
             var settable: DarwinBoolean = false
             let settableResult = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable)
-            if settableResult == .cannotComplete || settableResult == .invalidUIElement { return "0" }
+            if settableResult != .success && settableResult != .attributeUnsupported && settableResult != .noValue { return "0" }
             if settableResult == .success && settable.boolValue {
                 return "AXTextEditable"
             }
@@ -394,7 +439,7 @@ final class EventTap {
         menuTracking || InputSafety.excludedApplication(app?.bundleIdentifier)
     }
 
-    private func handleModifier(_ event: CGEvent, app: NSRunningApplication?, proxy: CGEventTapProxy?) -> CGEvent? {
+    private func handleModifier(_ event: CGEvent, app: NSRunningApplication?, proxy: CGEventTapProxy?, startedAt: TimeInterval) -> CGEvent? {
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags.rawValue
         let isDown: Bool
@@ -408,6 +453,7 @@ final class EventTap {
             if enabled, !excludesRemapping(app),
                let rule = match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app),
                !rule.alone.isEmpty {
+                guard authorizeConsumption(startedAt: startedAt) else { return event }
                 let pending = rule.actions.first?.lazy == true ? event.copy() : nil
                 taps[code] = (rule, ProcessInfo.processInfo.systemUptime, pending)
                 if pending != nil { return nil }
@@ -416,8 +462,9 @@ final class EventTap {
             let candidate = taps.removeValue(forKey: code)
             flushTaps(proxy)
             if let candidate {
-                let alone = enabled && ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout
+                let alone = enabled && !excludesRemapping(app) && ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout
                 if alone {
+                    guard authorizeConsumption(startedAt: startedAt) else { return event }
                     if proxy != nil {
                         // For non-lazy taps the physical release must arrive first.
                         if candidate.pending == nil { emit(event, proxy: proxy) }
@@ -448,20 +495,24 @@ final class EventTap {
     }
 
     private func process(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
+        let startedAt = ProcessInfo.processInfo.systemUptime
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             // Do not repeatedly re-enable a tap the OS disabled. Let physical
             // input through and allow an explicit retry from the menu.
             interrupt()
             return event
         }
-        if interrupted { return event }
+        if interrupted || suspending { return event }
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
+        // A protected field may prevent the matching key-up from arriving.
+        // Do not carry pending synthetic state across this transition.
+        if (!held.isEmpty || !taps.isEmpty || remapper.isRemapping) && !authorizeConsumption(startedAt: startedAt) { return event }
         if type == .flagsChanged {
             if event.getIntegerValueField(.keyboardEventKeycode) == 63 {
                 physicalFnDown = event.flags.rawValue & Modifiers.fn != 0
             }
             if enabled && (!taps.isEmpty || index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
-                return handleModifier(event, app: NSWorkspace.shared.frontmostApplication, proxy: proxy)
+                return handleModifier(event, app: NSWorkspace.shared.frontmostApplication, proxy: proxy, startedAt: startedAt)
             }
             return event
         }
@@ -513,7 +564,13 @@ final class EventTap {
         if excludesRemapping(app) {
             return event
         }
-        if let rule = match(stroke, app: app) {
+        let matched = match(stroke, app: app)
+        guard InputSafety.withinCallbackBudget(elapsed: ProcessInfo.processInfo.systemUptime - startedAt) else {
+            interrupt()
+            return event
+        }
+        if let rule = matched {
+            guard authorizeConsumption(startedAt: startedAt) else { return event }
             let extra = stroke.modifiers & ~rule.input.modifiers
             if rule.actions.count == 1, let output = rule.actions.first?.stroke {
                 var output = output
@@ -528,7 +585,8 @@ final class EventTap {
             return nil
         }
 
-        if stroke.kind == "mouse", stroke.code == 0,
+        if stroke.kind == "mouse", stroke.code == 0, legacyClick,
+           authorizeConsumption(startedAt: startedAt),
            remapper.shouldRemap(.down, control: stroke.modifiers & Modifiers.control != 0,
                command: stroke.modifiers & Modifiers.command != 0, option: stroke.modifiers & Modifiers.option != 0,
                enabled: enabled, inScope: scope.contains(app?.bundleIdentifier)) {

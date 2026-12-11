@@ -2,6 +2,14 @@ import XCTest
 @testable import MaccerCore
 
 final class InputSafetyTests: XCTestCase {
+    func testSlowOrInvalidCallbackCannotBeginSyntheticAction() {
+        XCTAssertTrue(InputSafety.withinCallbackBudget(elapsed: 0.001))
+        XCTAssertTrue(InputSafety.withinCallbackBudget(elapsed: 0.080))
+        XCTAssertFalse(InputSafety.withinCallbackBudget(elapsed: 0.335))
+        XCTAssertFalse(InputSafety.withinCallbackBudget(elapsed: -.infinity))
+        XCTAssertFalse(InputSafety.withinCallbackBudget(elapsed: .nan))
+    }
+
     func testActivationRequiresNeutralInputAndNormalApplication() {
         func allowed(_ bundle: String? = "org.mozilla.firefox", _ mods: UInt64 = 0,
                      button: Bool = false, key: Bool = false, secure: Bool = false, menu: Bool = false) -> Bool {

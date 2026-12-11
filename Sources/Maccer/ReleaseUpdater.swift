@@ -10,6 +10,8 @@ final class ReleaseUpdater {
     private let repo = "websterwh/maccer"
     private var timer: Timer?
     private var busy = false
+    var isBusy: Bool { busy }
+    var installationAllowed: () -> Bool = { true }
     private var schedule = UpdateSchedule()
     private var automaticInstall = false
     private var progress = ""
@@ -119,6 +121,11 @@ final class ReleaseUpdater {
                 }
                 self.record("Update available: \(release.tag_name)")
                 guard manual || (self.timer != nil && self.schedule.canOffer(tag: release.tag_name, now: Date())) else { return }
+                guard self.installationAllowed() else {
+                    self.record("Update available: \(release.tag_name) — waiting for the hardware session to end")
+                    self.schedule.retrySoon(now: Date())
+                    return
+                }
                 if !manual && (IsSecureEventInputEnabled() || (self.automaticInstall && !self.idleForUpdate())) {
                     self.record("Update available: \(release.tag_name) — waiting for idle input")
                     self.schedule.retrySoon(now: Date())
@@ -153,7 +160,7 @@ final class ReleaseUpdater {
         }
         let installed = Bundle.main.bundleURL.standardizedFileURL
         let pid = ProcessInfo.processInfo.processIdentifier
-        guard ask || (automaticInstall && idleForUpdate()) else {
+        guard installationAllowed(), ask || (automaticInstall && idleForUpdate()) else {
             schedule.retrySoon(now: Date())
             return
         }
@@ -161,7 +168,7 @@ final class ReleaseUpdater {
         do {
             let stage = try await prepare(release, installed: installed)
             do {
-                if !ask && (!automaticInstall || !idleForUpdate()) {
+                if !installationAllowed() || (!ask && (!automaticInstall || !idleForUpdate())) {
                     try? FileManager.default.removeItem(at: stage)
                     record("Update verified; installation deferred until idle")
                     schedule.retrySoon(now: Date())

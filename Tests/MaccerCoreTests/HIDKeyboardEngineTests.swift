@@ -24,7 +24,9 @@ final class HIDKeyboardEngineTests: XCTestCase {
         var e = HIDKeyboardEngine(rules: [rule()])
         _ = e.process(usage: 228, down: true, context: browser)
         XCTAssertEqual(e.process(usage: 4, down: true, context: browser), [.init(modifiers: 8), .init(modifiers: 8, keys: [4])])
-        XCTAssertEqual(e.process(usage: 228, down: false, context: browser), [.init(keys: [4])])
+        // Releasing the required modifier ends the synthetic key hold before
+        // changing modifiers; otherwise autorepeat could insert plain text.
+        XCTAssertEqual(e.process(usage: 228, down: false, context: browser), [.init(modifiers: 8), .init()])
         XCTAssertEqual(e.reset(), .init())
         XCTAssertTrue(e.process(usage: 4, down: false, context: browser).isEmpty)
     }
@@ -101,5 +103,93 @@ final class HIDKeyboardEngineTests: XCTestCase {
         let settings = HIDApplicationContext(bundle: "com.apple.systempreferences")
         _ = e.process(usage: 224, down: true, context: settings)
         XCTAssertEqual(e.process(usage: 4, down: true, context: settings), [.init(modifiers: 1, keys: [4])])
+    }
+
+    func testOneShotShortcutReleasesAndNeverRepeats() {
+        var r = rule()
+        r.actions[0].repeats = false
+        var e = HIDKeyboardEngine(rules: [r])
+        _ = e.process(usage: 224, down: true, context: browser)
+        XCTAssertEqual(e.process(usage: 4, down: true, context: browser),
+                       [.init(modifiers: 8), .init(modifiers: 8, keys: [4]), .init(modifiers: 8), .init(modifiers: 1)])
+        XCTAssertTrue(e.process(usage: 4, down: true, context: browser).isEmpty)
+        XCTAssertTrue(e.process(usage: 4, down: false, context: browser).isEmpty)
+        XCTAssertEqual(e.process(usage: 224, down: false, context: browser), [.init()])
+    }
+
+    func testSequenceAndStatefulRules() {
+        var first = rule()
+        first.actions = [Action(stroke: Stroke(code: 8, modifiers: Modifiers.command)),
+                         Action(kind: "variable", value: "1", name: "cut")]
+        var second = RemapRule(title: "Move", input: Stroke(code: 9, modifiers: Modifiers.control),
+                               actions: [Action(stroke: Stroke(code: 9, modifiers: Modifiers.command | Modifiers.option)),
+                                         Action(kind: "variable", value: "0", name: "cut")])
+        second.conditions = [Condition(type: "variable_if", name: "cut", value: "1")]
+        let fallback = RemapRule(title: "Paste", input: second.input, actions: [Action(stroke: Stroke(code: 9, modifiers: Modifiers.command))])
+        var e = HIDKeyboardEngine(rules: [first, second, fallback])
+        _ = e.process(usage: 224, down: true, context: browser)
+        XCTAssertEqual(e.process(usage: 4, down: true, context: browser),
+                       [.init(modifiers: 8), .init(modifiers: 8, keys: [6]), .init(modifiers: 8), .init(modifiers: 1)])
+        _ = e.process(usage: 4, down: false, context: browser)
+        XCTAssertEqual(e.process(usage: 25, down: true, context: browser),
+                       [.init(modifiers: 12), .init(modifiers: 12, keys: [25]), .init(modifiers: 12), .init(modifiers: 1)])
+        _ = e.process(usage: 25, down: false, context: browser)
+        XCTAssertEqual(e.process(usage: 25, down: true, context: browser),
+                       [.init(modifiers: 8), .init(modifiers: 8, keys: [25])])
+    }
+
+    func testSequenceCollisionPreservesHeldPhysicalInput() {
+        let r = RemapRule(title: "One shot", input: Stroke(code: 0),
+                          actions: [Action(stroke: Stroke(code: 11), repeats: false)])
+        var e = HIDKeyboardEngine(rules: [r])
+        _ = e.process(usage: 5, down: true, context: browser)
+        XCTAssertEqual(e.process(usage: 4, down: true, context: browser), [.init(keys: [4, 5])])
+        XCTAssertEqual(e.process(usage: 4, down: false, context: browser), [.init(keys: [5])])
+        XCTAssertEqual(e.process(usage: 5, down: false, context: browser), [.init()])
+    }
+
+    func testUnsupportedMixedSequenceDoesNotPartiallyExecute() {
+        var r = rule()
+        r.actions.append(Action(kind: "shell", value: "never execute"))
+        XCTAssertFalse(HIDKeyboardEngine.supports(r))
+        var e = HIDKeyboardEngine(rules: [r])
+        _ = e.process(usage: 224, down: true, context: browser)
+        XCTAssertEqual(e.process(usage: 4, down: true, context: browser), [.init(modifiers: 1, keys: [4])])
+    }
+
+    func testDifferentModifierChordsReleaseOldSyntheticHoldFirst() {
+        let first = rule()
+        var second = RemapRule(title: "Ctrl+B", input: Stroke(code: 11, modifiers: Modifiers.control),
+                               actions: [Action(stroke: Stroke(code: 11, modifiers: Modifiers.option))])
+        second.optional = Modifiers.caps
+        var e = HIDKeyboardEngine(rules: [first, second])
+        _ = e.process(usage: 224, down: true, context: browser, device: 1)
+        _ = e.process(usage: 4, down: true, context: browser, device: 1)
+        let reports = e.process(usage: 5, down: true, context: browser, device: 2)
+        XCTAssertEqual(reports.first, .init(modifiers: 8))
+        XCTAssertEqual(reports.last, .init(modifiers: 4, keys: [5]))
+        XCTAssertTrue(reports.allSatisfy { !$0.keys.contains(4) })
+        XCTAssertTrue(e.process(usage: 4, down: true, context: browser, device: 1).isEmpty)
+        XCTAssertTrue(e.process(usage: 4, down: false, context: browser, device: 1).isEmpty)
+        _ = e.process(usage: 5, down: false, context: browser, device: 2)
+        XCTAssertEqual(e.process(usage: 224, down: false, context: browser, device: 1), [.init()])
+    }
+
+    func testPhysicalHeldKeyIsNotRetargetedByNewRemap() {
+        var e = HIDKeyboardEngine(rules: [rule()])
+        _ = e.process(usage: 224, down: true, context: browser)
+        _ = e.process(usage: 5, down: true, context: browser)
+        XCTAssertEqual(e.process(usage: 4, down: true, context: browser), [.init(modifiers: 1, keys: [4, 5])])
+        _ = e.process(usage: 4, down: false, context: browser)
+        _ = e.process(usage: 5, down: false, context: browser)
+        XCTAssertEqual(e.process(usage: 224, down: false, context: browser), [.init()])
+    }
+
+    func testRemovingOtherDeviceEndsDependentSyntheticHold() {
+        var e = HIDKeyboardEngine(rules: [rule()])
+        _ = e.process(usage: 224, down: true, context: browser, device: 1)
+        _ = e.process(usage: 4, down: true, context: browser, device: 2)
+        XCTAssertEqual(e.removeDevice(1), [.init(modifiers: 8), .init()])
+        XCTAssertTrue(e.process(usage: 4, down: false, context: browser, device: 2).isEmpty)
     }
 }

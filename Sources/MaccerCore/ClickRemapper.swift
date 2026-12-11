@@ -6,6 +6,7 @@ public struct ClickRemapper {
     }
 
     private var remapping = false
+    public var isRemapping: Bool { remapping }
 
     public init() {}
 

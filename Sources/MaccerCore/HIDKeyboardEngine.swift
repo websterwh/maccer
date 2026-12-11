@@ -59,77 +59,115 @@ public struct HIDApplicationContext {
     }
 }
 
-/// Experimental keyboard-page engine, with per-device held state.
-/// Unsupported matching rules are passed through, not silently replaced by
-/// a lower-priority rule. No shell actions or protected text leave this engine.
-/// A platform adapter must provide a valid foreground context and release the
-/// device if the virtual output is lost. This is not the live device adapter.
+/// Keyboard-page rule engine with per-device ownership. Hardware output is
+/// limited to keyboard reports. Actions requiring the GUI user's privileges
+/// or an authoritative accessibility focus snapshot are never run as root.
 public struct HIDKeyboardEngine {
     private struct Held {
         let device: UInt64
         let input: UInt16
-        let output: UInt16
+        var output: UInt16?
         let consumed: UInt64
         let target: UInt64
         let mapped: Bool
     }
-    private let rules: [UInt16: [CompiledRule]]
+    private struct Candidate {
+        let full: CompiledRule
+        let appOnly: CompiledRule
+        let supportedConditions: Bool
+        init(_ rule: RemapRule) {
+            full = CompiledRule(rule)
+            var scoped = rule
+            scoped.conditions = rule.conditions.filter { Self.isAppCondition($0) }
+            appOnly = CompiledRule(scoped)
+            supportedConditions = rule.conditions.allSatisfy { Self.isAppCondition($0) ||
+                (($0.type == "variable_if" || $0.type == "variable_unless") && Self.localVariable($0.name)) }
+        }
+        private static func isAppCondition(_ condition: Condition) -> Bool {
+            condition.type == "frontmost_application_if" || condition.type == "frontmost_application_unless"
+        }
+        static func localVariable(_ name: String) -> Bool {
+            !name.isEmpty && !name.hasPrefix("accessibility.") && !name.hasPrefix("system.")
+        }
+    }
+    private enum Plan {
+        case hold(Held)
+        case sequence([Action], consumed: UInt64)
+    }
+    private let rules: [UInt16: [Candidate]]
     private var deviceModifiers: [UInt64: UInt8] = [:]
     private var physicalModifiers: UInt8 { deviceModifiers.values.reduce(0, |) }
+    private var variables: [String: String] = [:]
     private var held: [Held] = []
     private var report = HIDKeyboardReport()
     public var enabled = true
     public private(set) var capacityExceeded = false
 
     public init(rules: [RemapRule]) {
-        // Keep original priority, including unsupported matching rules.
-        self.rules = Dictionary(grouping: rules.filter { $0.enabled && $0.input.kind == "key" }.map(CompiledRule.init)) { $0.rule.input.code }
+        // Preserve original priority even when a higher rule is unsupported.
+        self.rules = Dictionary(grouping: rules.filter { $0.enabled && $0.input.kind == "key" }.map(Candidate.init)) { $0.full.rule.input.code }
     }
 
-    /// Reset on device removal, suspend or transport failure. Always emit
-    /// the empty report before releasing ownership of a working device.
+    /// Classify hardware support without inspecting input or executing actions.
+    /// This is a structural check, not proof that a physical driver works.
+    public static func supports(_ rule: RemapRule) -> Bool {
+        guard rule.input.kind == "key", !KeyCodes.isModifier(rule.input.code),
+              HIDKeyboardUsage.usage(rule.input.code) != nil,
+              rule.input.modifiers & (Modifiers.fn | Modifiers.caps) == 0,
+              rule.alone.isEmpty, !rule.actions.isEmpty,
+              Candidate(rule).supportedConditions else { return false }
+        return rule.actions.allSatisfy(supportsAction)
+    }
+
+    private static func supportsAction(_ action: Action) -> Bool {
+        if action.kind == "variable" { return Candidate.localVariable(action.name) }
+        guard action.kind == "stroke", action.lazy != true,
+              let s = action.stroke, s.kind == "key", !KeyCodes.isModifier(s.code),
+              HIDKeyboardUsage.usage(s.code) != nil, s.modifiers & (Modifiers.fn | Modifiers.caps) == 0 else { return false }
+        return true
+    }
+
     @discardableResult
     public mutating func reset() -> HIDKeyboardReport {
         deviceModifiers.removeAll(keepingCapacity: true)
+        variables.removeAll(keepingCapacity: true)
         capacityExceeded = false
         held.removeAll(keepingCapacity: true)
         report = HIDKeyboardReport()
         return report
     }
 
-    private func passthrough(_ usage: UInt16, device: UInt64) -> Held {
-        Held(device: device, input: usage, output: usage, consumed: 0, target: 0, mapped: false)
+    private func passthrough(_ usage: UInt16, device: UInt64) -> Plan {
+        .hold(Held(device: device, input: usage, output: usage, consumed: 0, target: 0, mapped: false))
     }
 
-    private func mapping(_ usage: UInt16, device: UInt64, context: HIDApplicationContext?) -> Held {
-        guard enabled, let context, !context.bundle.isEmpty,
-              !InputSafety.excludedApplication(context.bundle),
+    private func mapping(_ usage: UInt16, device: UInt64, context: HIDApplicationContext?) -> Plan {
+        guard enabled, let context, !InputSafety.excludedApplication(context.bundle),
               let code = HIDKeyboardUsage.macCode(usage), !KeyCodes.isModifier(code),
               let candidates = rules[code] else { return passthrough(usage, device: device) }
         let flags = HIDKeyboardUsage.flags(physicalModifiers) | (context.capsLock ? Modifiers.caps : 0)
         let input = Stroke(code: code, modifiers: flags & Modifiers.all, sides: flags & Modifiers.sideMask)
-        for compiled in candidates where compiled.rule.matches(input) {
-            let rule = compiled.rule
-            if context.path.isEmpty && rule.conditions.contains(where: { !$0.paths.isEmpty }) { return passthrough(usage, device: device) }
-            // App scoping can be evaluated safely even if a rule has an
-            // unsupported focus/variable condition. Such a rule may shadow
-            // the following rules, so conservatively pass through.
-            var appOnly = rule
-            appOnly.conditions = rule.conditions.filter { $0.type == "frontmost_application_if" || $0.type == "frontmost_application_unless" }
-            let matcher = appOnly.conditions.count == rule.conditions.count ? compiled : CompiledRule(appOnly)
-            guard matcher.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) else { continue }
-            guard appOnly.conditions.count == rule.conditions.count,
-                  rule.input.modifiers & (Modifiers.caps | Modifiers.fn) == 0,
-                  rule.alone.isEmpty, rule.actions.count == 1,
-                  let action = rule.actions.first, action.kind == "stroke", action.repeats,
-                  action.lazy != true, let output = action.stroke, output.kind == "key",
-                  !KeyCodes.isModifier(output.code),
-                  output.modifiers & (Modifiers.fn | Modifiers.caps) == 0,
-                  let targetUsage = output.code == code ? usage : HIDKeyboardUsage.usage(output.code)
-            else { return passthrough(usage, device: device) }
-            // Optional physical modifiers pass through, like the native engine.
-            let target = output.modifiers | (output.sides ?? 0)
-            return Held(device: device, input: usage, output: targetUsage, consumed: rule.input.modifiers, target: target, mapped: true)
+        for candidate in candidates where candidate.full.rule.matches(input) {
+            let rule = candidate.full.rule
+            if context.path.isEmpty && rule.conditions.contains(where: { !$0.paths.isEmpty }) {
+                return passthrough(usage, device: device)
+            }
+            guard candidate.appOnly.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) else { continue }
+            // An unsupported focus/system condition may shadow later rules.
+            // Never guess it true or run a root-side shell/application action.
+            guard candidate.supportedConditions else { return passthrough(usage, device: device) }
+            guard candidate.full.matches(input, bundle: context.bundle, path: context.path,
+                                         variable: { variables[$0] ?? "0" }) else { continue }
+            guard rule.input.modifiers & (Modifiers.fn | Modifiers.caps) == 0,
+                  rule.alone.isEmpty, !rule.actions.isEmpty,
+                  rule.actions.allSatisfy(Self.supportsAction) else { return passthrough(usage, device: device) }
+            if rule.actions.count == 1, let action = rule.actions.first,
+               action.kind == "stroke", action.repeats, let output = action.stroke,
+               let targetUsage = output.code == code ? usage : HIDKeyboardUsage.usage(output.code) {
+                let target = output.modifiers | (output.sides ?? 0)
+                return .hold(Held(device: device, input: usage, output: targetUsage, consumed: rule.input.modifiers, target: target, mapped: true))
+            }
+            return .sequence(rule.actions, consumed: rule.input.modifiers)
         }
         return passthrough(usage, device: device)
     }
@@ -137,61 +175,143 @@ public struct HIDKeyboardEngine {
     private func modifiers(for key: Held?) -> UInt8 {
         guard let key, key.mapped else { return physicalModifiers }
         let current = HIDKeyboardUsage.flags(physicalModifiers)
-        // If the physical required modifier has been released, release its
-        // synthetic counterpart immediately rather than leaving it stuck.
         guard current & key.consumed == key.consumed else { return physicalModifiers }
-        let remaining = current & ~(key.consumed | Modifiers.sideBits(for: key.consumed))
-        return HIDKeyboardUsage.bits(remaining | key.target, preferring: physicalModifiers)
+        return modifierBits(consuming: key.consumed, adding: key.target)
     }
 
-    /// Device removal must not release keys or modifiers held by another
-    /// keyboard. The current live preview still selects only one interface.
+    private func modifierBits(consuming: UInt64, adding: UInt64) -> UInt8 {
+        let current = HIDKeyboardUsage.flags(physicalModifiers)
+        let remaining = current & ~(consuming | Modifiers.sideBits(for: consuming))
+        return HIDKeyboardUsage.bits(remaining | adding, preferring: physicalModifiers)
+    }
+
+    private func desiredReport() -> HIDKeyboardReport {
+        // A swallowed, completed one-shot does not own the global modifiers.
+        HIDKeyboardReport(modifiers: modifiers(for: held.last(where: { $0.output != nil })), keys: held.compactMap(\.output))
+    }
+
+    /// One keyboard report has exactly one modifier bitset. End an old
+    /// synthetic hold before changing that bitset incompatibly. Keep the
+    /// physical ownership entry until its real release, so duplicate downs
+    /// cannot restart the old shortcut.
+    private mutating func endConflictingMappedHolds(target: UInt8) {
+        let flags = HIDKeyboardUsage.flags(physicalModifiers)
+        for i in held.indices where held[i].mapped && held[i].output != nil {
+            if flags & held[i].consumed != held[i].consumed || modifiers(for: held[i]) != target {
+                held[i].output = nil
+            }
+        }
+    }
+
+    private mutating func appendHold(_ requested: Held, into result: inout [HIDKeyboardReport]) {
+        var key = requested
+        let target = modifiers(for: key)
+        if key.mapped && target != report.modifiers &&
+            held.contains(where: { !$0.mapped && $0.output != nil }) {
+            // A remap must not change the modifiers of another physical key
+            // that is still held. Pass the new key through instead.
+            key = Held(device: key.device, input: key.input, output: key.input,
+                       consumed: 0, target: 0, mapped: false)
+        }
+        endConflictingMappedHolds(target: modifiers(for: key))
+        // Release an ended output BEFORE adding a new physical owner, even
+        // when both use the same HID usage with different modifiers.
+        transition(to: desiredReport(), into: &result)
+        held.append(key)
+    }
+
+    /// Emit transitions in order: release keys before restoring modifiers,
+    /// and establish modifiers before a new key-down. No event history.
+    private mutating func transition(to next: HIDKeyboardReport, into result: inout [HIDKeyboardReport]) {
+        guard report != next else { return }
+        let retained = report.keys.filter { next.keys.contains($0) }
+        if retained != report.keys && report.modifiers != next.modifiers {
+            let released = HIDKeyboardReport(modifiers: report.modifiers, keys: retained)
+            result.append(released)
+            report = released
+        }
+        if report.modifiers != next.modifiers && report.keys != next.keys {
+            let flags = HIDKeyboardReport(modifiers: next.modifiers, keys: report.keys)
+            result.append(flags)
+            report = flags
+        }
+        if report != next { result.append(next); report = next }
+    }
+
+    /// Preflight an entire one-shot sequence before mutating variables or
+    /// emitting any reports. A collision with an already held output cannot
+    /// be represented as an independent press in a single HID report.
+    private func canExecute(_ actions: [Action], inputUsage: UInt16) -> Bool {
+        guard actions.count <= 32 else { return false }
+        for action in actions where action.kind == "stroke" {
+            guard let s = action.stroke,
+                  let usage = HIDKeyboardUsage.macCode(inputUsage) == s.code ? inputUsage : HIDKeyboardUsage.usage(s.code),
+                  !report.keys.contains(usage), report.keys.count < 32 else { return false }
+        }
+        // Changing a shared modifier during another held chord can trigger
+        // unintended autorepeat/shortcuts. Leave this input physical instead.
+        return !actions.contains(where: { $0.kind == "stroke" }) || report.keys.isEmpty
+    }
+
+    private mutating func execute(_ actions: [Action], consuming: UInt64,
+                                  inputUsage: UInt16, into result: inout [HIDKeyboardReport]) {
+        let baseline = report
+        for action in actions {
+            if action.kind == "variable" {
+                variables[action.name] = action.value
+            } else if let s = action.stroke,
+                      let usage = HIDKeyboardUsage.macCode(inputUsage) == s.code ? inputUsage : HIDKeyboardUsage.usage(s.code) {
+                let bits = modifierBits(consuming: consuming, adding: s.modifiers | (s.sides ?? 0))
+                transition(to: HIDKeyboardReport(modifiers: bits, keys: baseline.keys + [usage]), into: &result)
+                transition(to: HIDKeyboardReport(modifiers: bits, keys: baseline.keys), into: &result)
+            }
+        }
+        transition(to: baseline, into: &result)
+    }
+
     public mutating func removeDevice(_ device: UInt64) -> [HIDKeyboardReport] {
-        let previous = report
         deviceModifiers.removeValue(forKey: device)
         held.removeAll { $0.device == device }
-        report = HIDKeyboardReport(modifiers: modifiers(for: held.last), keys: held.map(\.output))
-        if report == previous { return [] }
-        if report.modifiers != previous.modifiers && report.keys != previous.keys {
-            return [HIDKeyboardReport(modifiers: previous.modifiers, keys: report.keys), report]
-        }
-        return [report]
+        // A disconnected keyboard may have started a stateful action.
+        // Do not carry its variables into a later, unrelated gesture.
+        variables.removeAll(keepingCapacity: true)
+        endConflictingMappedHolds(target: report.modifiers)
+        var result: [HIDKeyboardReport] = []
+        transition(to: desiredReport(), into: &result)
+        return result
     }
 
-    /// Input is a USB keyboard-page usage and its physical up/down state.
-    /// A duplicate down does not synthesize a second press: the virtual HID
-    /// device/OS handles autorepeat. App changes cannot change a held key's
-    /// selected output. The last pressed nonmodifier determines report modifiers
-    /// when overlapping chords have incompatible requirements.
+    /// Input is a keyboard-page usage and physical up/down state. Identical
+    /// usages from different devices have separate ownership. Ordinary held
+    /// chords still rely on the OS for autorepeat; one-shot sequences do not.
     public mutating func process(usage: UInt16, down: Bool, context: HIDApplicationContext?, device: UInt64 = 0) -> [HIDKeyboardReport] {
-        guard usage >= 4 else { return [] } // USB HID rollover/error codes
-        let previous = report
+        guard usage >= 4 else { return [] }
+        var result: [HIDKeyboardReport] = []
         if let bit = HIDKeyboardUsage.modifierBit(usage) {
             var bits = deviceModifiers[device, default: 0]
             if down { bits |= bit } else { bits &= ~bit }
             if bits == 0 { deviceModifiers.removeValue(forKey: device) }
             else { deviceModifiers[device] = bits }
+            endConflictingMappedHolds(target: report.modifiers)
         } else if down {
             guard !held.contains(where: { $0.device == device && $0.input == usage }) else { return [] }
-            // Driver reports contain 32 nonmodifier usages. Never silently
-            // truncate a report or accept more state than the output supports.
             guard held.count < 32 else { capacityExceeded = true; return [] }
-            held.append(mapping(usage, device: device, context: context))
+            switch mapping(usage, device: device, context: context) {
+            case .hold(let key):
+                appendHold(key, into: &result)
+            case .sequence(let actions, let consumed):
+                if canExecute(actions, inputUsage: usage) {
+                    execute(actions, consuming: consumed, inputUsage: usage, into: &result)
+                    held.append(Held(device: device, input: usage, output: nil, consumed: 0, target: 0, mapped: false))
+                } else {
+                    appendHold(Held(device: device, input: usage, output: usage, consumed: 0, target: 0, mapped: false), into: &result)
+                }
+            }
         } else {
             guard let index = held.firstIndex(where: { $0.device == device && $0.input == usage }) else { return [] }
             held.remove(at: index)
         }
-        report = HIDKeyboardReport(modifiers: modifiers(for: held.last), keys: held.map(\.output))
-        guard report != previous else { return [] }
-        // For a key transition, emit modifier changes separately so the
-        // target application sees the intended flags before a press and
-        // sees the mapped key released before the physical flags return.
-        if report.modifiers != previous.modifiers && report.keys != previous.keys {
-            let intermediate = down
-                ? HIDKeyboardReport(modifiers: report.modifiers, keys: previous.keys)
-                : HIDKeyboardReport(modifiers: previous.modifiers, keys: report.keys)
-            return [intermediate, report]
-        }
-        return [report]
+        transition(to: desiredReport(), into: &result)
+        return result
     }
 }

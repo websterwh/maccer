@@ -1,6 +1,12 @@
+import Foundation
+
 /// Rules for starting and resuming an input backend. A neutral input state
 /// prevents a new tap from seeing the second half of an existing gesture.
 public enum InputSafety {
+    /// Do not begin a synthetic action after slow foreground/focus lookup.
+    public static func withinCallbackBudget(elapsed: TimeInterval) -> Bool {
+        elapsed.isFinite && elapsed >= 0 && elapsed <= 0.080
+    }
     public static func excludedApplication(_ bundle: String?) -> Bool {
         guard let bundle, !bundle.isEmpty else { return true }
         return ["com.websterwh.maccer", "com.apple.systempreferences",
