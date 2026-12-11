@@ -16,6 +16,18 @@ final class ReleaseVersionTests: XCTestCase {
 
 
 extension ReleaseVersionTests {
+    func testLatestLookupCacheBuster() {
+        let repo = "websterwh/maccer"
+        let first = ReleaseVersion.githubLatestURL(repository: repo)
+        let second = ReleaseVersion.githubLatestURL(repository: repo)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(first.scheme, "https")
+        XCTAssertEqual(first.host, "github.com")
+        XCTAssertEqual(first.path, "/websterwh/maccer/releases/latest")
+        XCTAssertEqual(URLComponents(url: first, resolvingAgainstBaseURL: false)?.queryItems?.first?.name, "maccer_check")
+        XCTAssertNil(ReleaseVersion.githubReleaseTag(first, repository: repo))
+    }
+
     func testPublicReleaseRedirectValidation() {
         let repository = "websterwh/maccer"
         let base = "https://github.com/\(repository)/releases/tag/"

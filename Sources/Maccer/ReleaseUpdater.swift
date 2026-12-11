@@ -195,7 +195,7 @@ final class ReleaseUpdater {
         var errors: [String] = []
         for method in ["HEAD", "GET"] {
             do {
-                let url = URL(string: "https://github.com/\(repo)/releases/latest")!
+                let url = ReleaseVersion.githubLatestURL(repository: repo)
                 var req = request(url, current: current)
                 req.httpMethod = method
                 let (_, response) = try await session.data(for: req)

@@ -16,6 +16,17 @@ public struct ReleaseVersion: Comparable, Equatable {
 
 
 extension ReleaseVersion {
+    /// An ephemeral URLSession does not bypass intermediate HTTP caches.
+    /// Use a fresh query on the lookup URL, never on a release asset.
+    public static func githubLatestURL(repository: String, nonce: UUID = UUID()) -> URL {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "github.com"
+        components.path = "/\(repository)/releases/latest"
+        components.queryItems = [URLQueryItem(name: "maccer_check", value: nonce.uuidString)]
+        return components.url!
+    }
+
     /// Only accept an exact stable tag URL on the expected public repository.
     public static func githubReleaseTag(_ url: URL, repository: String) -> String? {
         guard url.scheme == "https", url.host == "github.com",
