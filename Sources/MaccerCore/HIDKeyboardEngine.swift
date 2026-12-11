@@ -101,6 +101,8 @@ public struct HIDKeyboardEngine {
     private var held: [Held] = []
     private var report = HIDKeyboardReport()
     public var enabled = true
+    public var currentReport: HIDKeyboardReport { report }
+    public var physicalModifierBits: UInt8 { physicalModifiers }
     public private(set) var capacityExceeded = false
 
     public init(rules: [RemapRule]) {
@@ -267,6 +269,15 @@ public struct HIDKeyboardEngine {
             }
         }
         transition(to: baseline, into: &result)
+    }
+
+    /// Restore physical modifier state before an independent pointer gesture.
+    /// Retain physical ownership of cancelled keys until their real releases.
+    public mutating func endMappedHolds() -> [HIDKeyboardReport] {
+        for i in held.indices where held[i].mapped { held[i].output = nil }
+        var result: [HIDKeyboardReport] = []
+        transition(to: desiredReport(), into: &result)
+        return result
     }
 
     public mutating func removeDevice(_ device: UInt64) -> [HIDKeyboardReport] {

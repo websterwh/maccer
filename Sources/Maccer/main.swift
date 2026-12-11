@@ -23,10 +23,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let permissionMenu = NSMenu(title: "Permissions")
     private let retry = NSMenuItem(title: "Retry Event Tap", action: #selector(retryTap), keyEquivalent: "")
     private var menuTracking = false
+    private var loginState: SMAppService.Status = .notRegistered
+    private var scopeMenuSignature: String?
+    private var permissionMenuSignature: String?
     private var sessionActive = true
     private var sleeping = false
     private var previewRecovery: HIDPreviewRecovery?
     private var previewTimer: Timer?
+    private var sessionPermit: HIDSessionPermit?
     private let externalModeItem = NSMenuItem(title: "Use external HID remapper…", action: #selector(toggleExternalMode), keyEquivalent: "")
     private let independentHIDItem = NSMenuItem(title: "Independent HID preview…", action: #selector(toggleIndependentHID), keyEquivalent: "")
     private var independentHIDMode: Bool { defaults.bool(forKey: "independentHIDPreview") }
@@ -60,7 +64,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tap.onInterrupted = { [weak self] in self?.checkPermissions() }
         updater.installationAllowed = { [weak self] in self.map { !$0.independentHIDMode && $0.sessionActive && !$0.sleeping } ?? false }
         tap.rules = ruleStore.rules
-        ruleStore.onChange = { [weak self] rules in self?.tap.rules = rules; self?.refreshMenu() }
+        ruleStore.onChange = { [weak self] rules in
+            guard let self else { return }
+            self.sessionPermit?.revoke()
+            self.tap.rules = rules
+            self.refreshMenu()
+        }
         selectedApps = defaults.dictionary(forKey: "selectedApps") as? [String: String] ?? [:]
         updateScope()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -127,12 +136,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceSessionChanged(_:)), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceSessionChanged(_:)), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
         if independentHIDMode { beginPreviewRecovery(window: 0) }
+        refreshLoginState()
         checkPermissions()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         permissionRetry?.invalidate()
         previewTimer?.invalidate()
+        sessionPermit?.revoke()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         tap.stop()
         if instanceLock >= 0 { close(instanceLock); instanceLock = -1 }
@@ -185,6 +196,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         tap.menuTracking = true
+        // The login status is refreshed off the input run loop.
+        refreshLoginState()
         checkPermissions()
         menuTracking = true
     }
@@ -197,11 +210,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func workspaceWillSleep(_ notification: Notification) {
         sleeping = true
+        sessionPermit?.revoke()
         tap.stop()
     }
 
     @objc private func workspaceSessionChanged(_ notification: Notification) {
         sessionActive = notification.name == NSWorkspace.sessionDidBecomeActiveNotification
+        if !sessionActive { sessionPermit?.revoke() }
         checkPermissions()
     }
 
@@ -294,13 +309,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         independentHIDItem.state = independentHIDMode ? .on : .off
         independentHIDItem.isEnabled = independentHIDMode || !defaults.bool(forKey: "externalHIDMode")
         scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
-        rebuildScopeMenu()
+        let scopeSignature = String(tap.scope.systemWide) + "|" + selectedApps.sorted { $0.key < $1.key }.map { $0.key + "=" + $0.value }.joined(separator: "|")
+        if scopeMenuSignature != scopeSignature {
+            scopeMenuSignature = scopeSignature
+            rebuildScopeMenu()
+        }
         permissionHelp.isHidden = externalMode
         permissionSectionStart.isHidden = externalMode
         permissionSectionEnd.isHidden = externalMode
         permissionHelp.title = ax && listen && post ? "Permissions — Granted" : "Permissions — Attention needed"
-        rebuildPermissionMenu(ax: ax, listen: listen, post: post)
-        let nativeStatus = SMAppService.mainApp.status
+        let permissionSignature = [ax, listen, post, tap.isRunning, tap.enabled].map { $0 ? "1" : "0" }.joined()
+        if permissionMenuSignature != permissionSignature {
+            permissionMenuSignature = permissionSignature
+            rebuildPermissionMenu(ax: ax, listen: listen, post: post)
+        }
+        let nativeStatus = loginState
         login.state = fallbackLoginEnabled || nativeStatus == .enabled ? .on : (nativeStatus == .requiresApproval ? .mixed : .off)
         login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
         login.isEnabled = true
@@ -371,8 +394,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             if self.independentHIDMode {
                 let lease = HIDBackendLock()
+                self.sessionPermit?.revoke()
                 guard lease.acquire() else {
-                    self.showHIDNotice("HID preview is still running", "Wait for the bounded session to end or stop it in Terminal. Native remapping remains stopped.")
+                    // The running helper sees the revoked session and exits.
+                    // The existing recovery timer waits for ownership release.
                     return
                 }
                 lease.release()
@@ -435,6 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func endIndependentPreview() {
         previewTimer?.invalidate(); previewTimer = nil
         previewRecovery = nil
+        sessionPermit?.revoke(); sessionPermit = nil
         defaults.set(false, forKey: "independentHIDPreview")
         tap.clearInterruption()
         checkPermissions()
@@ -451,13 +477,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func chooseHIDDevice(_ devices: [(UInt64, String)], helper: URL) {
         guard !externalMode, !updater.isBusy else { return }
         guard !devices.isEmpty else {
-            showHIDNotice("No eligible USB keyboards", "The preview never seizes your built-in keyboard or a mouse. Native remapping is unchanged.")
+            showHIDNotice("No eligible USB keyboards", "No supported external USB keyboard or pointer interfaces were found. Native remapping is unchanged.")
             return
         }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Independent HID — supervised preview"
-        alert.informativeText = "Select up to four external USB keyboard interfaces, leaving a separate working recovery keyboard unselected. Stop Karabiner Core-Service first. The preview lasts at most 15 seconds; advanced system actions and mouse remaps remain unavailable. Maccer copies an administrator command but will not run it. Native remapping resumes when the helper exits or the authorization window expires."
+        alert.informativeText = "Select up to four supported external USB keyboard/pointer interfaces, including at least one keyboard. Leave separate working keyboard and pointer recovery inputs unselected. Stop Karabiner Core-Service first. The preview lasts at most 15 seconds. Selected pointer interfaces support basic button-to-button remaps; advanced system actions remain unavailable. Maccer copies an administrator command but will not run it. Native remapping resumes when the helper exits or the authorization window expires."
         let choices = NSStackView()
         choices.orientation = .vertical
         choices.alignment = .leading
@@ -482,11 +508,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        guard let permit = try? HIDSessionPermit() else {
+            showHIDNotice("Could not authorize a hardware session", "Native remapping is unchanged.")
+            return
+        }
+        sessionPermit = permit
         defaults.set(true, forKey: "independentHIDPreview")
         tap.stop()
         checkPermissions()
         beginPreviewRecovery()
-        let command = "/usr/bin/sudo " + quote(helper.path) + " --pilot " + selected.map(String.init).joined(separator: ",") + " " + quote(rules.path)
+        let command = "/usr/bin/sudo " + quote(helper.path) + " --pilot " + selected.map(String.init).joined(separator: ",") + " " + quote(rules.path) + " " + quote(permit.token)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
         showHIDNotice("Preview command copied", "Paste the command in Terminal and approve it yourself within two minutes. Do not test with real credentials. Native remapping will recover automatically after the helper exits, or if no helper starts. You can also end the preview in the menu.")
@@ -670,6 +701,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func refreshLoginState() {
+        DispatchQueue.global(qos: .utility).async {
+            let state = SMAppService.mainApp.status
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.loginState = state
+                self.refreshMenu()
+            }
+        }
+    }
+
     @objc private func openLoginSettings() { SMAppService.openSystemSettingsLoginItems() }
 
     @objc private func toggleLogin() {
@@ -724,6 +766,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+        refreshLoginState()
         refreshMenu()
     }
 

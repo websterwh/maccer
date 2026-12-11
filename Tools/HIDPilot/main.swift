@@ -1,9 +1,15 @@
 import Foundation
 import Darwin
 
+@_cdecl("maccer_hid_classify")
+func classifyHID(_ page: UInt32, _ usage: UInt32, _ relative: Bool,
+                 _ minimum: Int64, _ maximum: Int64) -> Int32 {
+    HIDReportRoute.classify(page: page, usage: usage, relative: relative, minimum: minimum, maximum: maximum).rawValue
+}
+
 private final class Pilot {
-    var engine: HIDKeyboardEngine
-    init(rules: [RemapRule]) { engine = HIDKeyboardEngine(rules: rules) }
+    var router: HIDInputRouter
+    init(rules: [RemapRule]) { router = HIDInputRouter(rules: rules) }
 }
 
 private func loadRules(_ path: String, owner: uid_t) throws -> [RemapRule] {
@@ -39,7 +45,7 @@ if args.count == 2 && args[1] == "--list" {
 if args.count == 3 && args[1] == "--check-rules" {
     do {
         let rules = try loadRules(args[2], owner: getuid()).filter(\.enabled)
-        let supported = rules.filter(HIDKeyboardEngine.supports).count
+        let supported = rules.filter { HIDKeyboardEngine.supports($0) || HIDInputRouter.supportsPointer($0) }.count
         print("Enabled rules: \(rules.count); structurally supported: \(supported); not supported: \(rules.count - supported)")
         print("Structural compatibility only. No input devices opened and no actions executed.")
         exit(0)
@@ -49,11 +55,11 @@ if args.count == 3 && args[1] == "--check-rules" {
     }
 }
 
-private let ids = args.count == 4 ? args[2].split(separator: ",", omittingEmptySubsequences: false).compactMap { UInt64($0) } : []
-guard args.count == 4, args[1] == "--pilot", (1...4).contains(ids.count),
+private let ids = args.count == 5 ? args[2].split(separator: ",", omittingEmptySubsequences: false).compactMap { UInt64($0) } : []
+guard args.count == 5, args[1] == "--pilot", (1...4).contains(ids.count),
       ids.count == args[2].split(separator: ",", omittingEmptySubsequences: false).count,
-      ids.allSatisfy({ $0 != 0 }), Set(ids).count == ids.count else {
-    fputs("Usage: MaccerHIDPilot --list OR --check-rules <rules.json> OR --pilot <registry-id[,registry-id...]> <rules.json>\n", stderr)
+      ids.allSatisfy({ $0 != 0 }), Set(ids).count == ids.count, UUID(uuidString: args[4]) != nil else {
+    fputs("Usage: MaccerHIDPilot --list OR --check-rules <rules.json> OR --pilot <registry-id[,registry-id...]> <rules.json> <session-token>\n", stderr)
     exit(2)
 }
 guard geteuid() == 0,
@@ -66,15 +72,26 @@ do {
     let rules = try loadRules(args[3], owner: owner)
     let pilot = Pilot(rules: rules)
     let result = ids.withUnsafeBufferPointer { selected in
-        maccer_hid_run(selected.baseAddress, selected.count, Unmanaged.passUnretained(pilot).toOpaque()) { context, device, usage, down, bundle, path, capsLock in
+        maccer_hid_run(selected.baseAddress, selected.count, args[4], Unmanaged.passUnretained(pilot).toOpaque()) { context, device, rawRoute, usage, value, bundle, path, capsLock in
             guard let context else { maccer_hid_abort(); return }
             let p = Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue()
             let app = bundle.map { HIDApplicationContext(bundle: String(cString: $0), path: path.map { String(cString: $0) } ?? "", capsLock: capsLock) }
-            let reports = p.engine.process(usage: usage, down: down, context: app, device: device)
-            if p.engine.capacityExceeded { maccer_hid_abort(); return }
-            for report in reports {
-                let ok = report.keys.withUnsafeBufferPointer { maccer_hid_post(report.modifiers, $0.baseAddress, $0.count) }
-                if !ok { break }
+            guard let route = HIDReportRoute(rawValue: rawRoute) else { maccer_hid_abort(); return }
+            let reports = p.router.process(route: route, device: device, usage: usage, value: value, context: app)
+            if p.router.failed { maccer_hid_abort(); return }
+            for output in reports {
+                let ok: Bool
+                switch output {
+                case .keyboard(let report):
+                    ok = report.keys.withUnsafeBufferPointer { maccer_hid_post(report.modifiers, $0.baseAddress, $0.count) }
+                case .auxiliary(.consumer(let keys)):
+                    ok = keys.withUnsafeBufferPointer { maccer_hid_post_aux(HIDReportRoute.consumer.rawValue, $0.baseAddress, $0.count) }
+                case .auxiliary(.system(let keys)):
+                    ok = keys.withUnsafeBufferPointer { maccer_hid_post_aux(HIDReportRoute.system.rawValue, $0.baseAddress, $0.count) }
+                case .auxiliary(.pointer(let report)):
+                    ok = maccer_hid_post_pointer(report.buttons, report.x, report.y, report.wheel, report.pan)
+                }
+                if !ok { return }
             }
         }
     }
