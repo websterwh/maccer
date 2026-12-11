@@ -1,0 +1,32 @@
+name: Independent HID preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Tools/HIDPilot/**'
+      - 'Tools/HIDDriverProbe/**'
+      - 'Sources/MaccerCore/**'
+      - 'Tests/MaccerCoreTests/**'
+      - 'scripts/build-hid-*.sh'
+      - '.github/workflows/hid-preview.yml'
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+      - run: ./scripts/build-hid-pilot.sh
+      - name: Confirm privileged input cannot start without authorization
+        shell: bash
+        run: |
+          set +e
+          .build/hid-probe/MaccerHIDDriverProbe
+          probe_status=$?
+          .build/hid-probe/MaccerHIDPilot --pilot 1 /dev/null
+          pilot_status=$?
+          set -e
+          test "$probe_status" -eq 3
+          test "$pilot_status" -eq 3

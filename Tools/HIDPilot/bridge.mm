@@ -1,0 +1,265 @@
+#include "bridge.h"
+#import <AppKit/AppKit.h>
+#import <IOKit/hid/IOHIDLib.h>
+#import <IOKit/IOKitLib.h>
+#import <SystemConfiguration/SystemConfiguration.h>
+#import <CoreGraphics/CoreGraphics.h>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <memory>
+#include <thread>
+#include <unistd.h>
+#include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
+#include <pqrs/osx/autorelease_pool.hpp>
+
+namespace {
+namespace service = pqrs::karabiner::driverkit::virtual_hid_device_service;
+namespace reports = pqrs::karabiner::driverkit::virtual_hid_device_driver::hid_report;
+std::atomic<bool> lost{false}, ready{false}, failed{false};
+volatile std::sig_atomic_t interrupted = 0;
+service::client *active = nullptr;
+void *callback_context = nullptr;
+MaccerHIDInput callback = nullptr;
+bool in_callback = false;
+
+bool is_true(IOHIDDeviceRef device, CFStringRef key) {
+    CFTypeRef value = IOHIDDeviceGetProperty(device, key);
+    return value && CFEqual(value, kCFBooleanTrue);
+}
+bool string_is(IOHIDDeviceRef device, CFStringRef key, CFStringRef expected) {
+    CFTypeRef value = IOHIDDeviceGetProperty(device, key);
+    return value && CFGetTypeID(value) == CFStringGetTypeID() && CFEqual(value, expected);
+}
+uint64_t registry_id(IOHIDDeviceRef device) {
+    uint64_t id = 0;
+    auto entry = IOHIDDeviceGetService(device);
+    if (entry) IORegistryEntryGetRegistryEntryID(entry, &id);
+    return id;
+}
+bool eligible(IOHIDDeviceRef d) {
+    // Reject the internal and virtual keyboards; the preview only supports
+    // explicitly selected external USB keyboard interfaces.
+    if (!IOHIDDeviceConformsTo(d, kHIDPage_GenericDesktop, kHIDUsage_GD_Keyboard) ||
+        !string_is(d, CFSTR("Transport"), CFSTR("USB")) ||
+        is_true(d, CFSTR("Built-In")) || is_true(d, CFSTR("VirtualHIDDevice"))) return false;
+    return registry_id(d) != 0;
+}
+IOHIDDeviceRef find_device(uint64_t wanted, bool list) {
+    IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (!manager) return nullptr;
+    NSDictionary *match = @{ @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop),
+                             @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Keyboard) };
+    IOHIDManagerSetDeviceMatching(manager, (__bridge CFDictionaryRef)match);
+    // Copy the currently matched devices without opening their input streams.
+    CFSetRef devices = IOHIDManagerCopyDevices(manager);
+    IOHIDDeviceRef selected = nullptr;
+    if (devices) {
+        NSSet *set = (__bridge NSSet *)devices;
+        for (id object in set) {
+            IOHIDDeviceRef device = (__bridge IOHIDDeviceRef)object;
+            if (!eligible(device)) continue;
+            uint64_t id = registry_id(device);
+            if (list) {
+                CFTypeRef product = IOHIDDeviceGetProperty(device, CFSTR("Product"));
+                NSString *name = product && CFGetTypeID(product) == CFStringGetTypeID() ? (__bridge NSString *)product : @"External USB keyboard";
+                std::printf("%llu  %s\n", static_cast<unsigned long long>(id), name.UTF8String);
+            } else if (id == wanted) {
+                selected = (IOHIDDeviceRef)CFRetain(device);
+                break;
+            }
+        }
+        CFRelease(devices);
+    }
+    CFRelease(manager);
+    return selected;
+}
+bool keyboard_only(IOHIDDeviceRef device) {
+    CFArrayRef elements = IOHIDDeviceCopyMatchingElements(device, nullptr, kIOHIDOptionsTypeNone);
+    if (!elements) return false;
+    bool result = true;
+    for (CFIndex i=0; i<CFArrayGetCount(elements); ++i) {
+        auto element = (IOHIDElementRef)CFArrayGetValueAtIndex(elements, i);
+        const auto type = IOHIDElementGetType(element);
+        if (type >= kIOHIDElementTypeInput_Misc && type <= kIOHIDElementTypeInput_ScanCodes &&
+            IOHIDElementGetUsagePage(element) != kHIDPage_KeyboardOrKeypad) {
+            result = false;
+            break;
+        }
+    }
+    CFRelease(elements);
+    return result;
+}
+bool no_keys_down(IOHIDDeviceRef device) {
+    CFArrayRef elements = IOHIDDeviceCopyMatchingElements(device, nullptr, kIOHIDOptionsTypeNone);
+    if (!elements) return false;
+    bool result = true;
+    for (CFIndex i=0; i<CFArrayGetCount(elements); ++i) {
+        auto element = (IOHIDElementRef)CFArrayGetValueAtIndex(elements, i);
+        const auto type = IOHIDElementGetType(element);
+        if (type < kIOHIDElementTypeInput_Misc || type > kIOHIDElementTypeInput_ScanCodes ||
+            IOHIDElementGetUsagePage(element) != kHIDPage_KeyboardOrKeypad ||
+            IOHIDElementGetUsage(element) < 4) continue;
+        IOHIDValueRef value = nullptr;
+        if (IOHIDDeviceGetValue(device, element, &value) != kIOReturnSuccess || !value || IOHIDValueGetIntegerValue(value) != 0) {
+            result = false;
+            break;
+        }
+    }
+    CFRelease(elements);
+    return result;
+}
+bool gui_console_authorized() {
+    // Do not run as a persistent system daemon or from another user's session.
+    uid_t uid = 0;
+    CFStringRef user = SCDynamicStoreCopyConsoleUser(nullptr, &uid, nullptr);
+    if (!user) return false;
+    CFRelease(user);
+    const char *sudo_uid = getenv("SUDO_UID");
+    if (!sudo_uid || uid == 0 || std::to_string(uid) != sudo_uid) return false;
+    return NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.length > 0;
+}
+bool other_remapper_active() {
+    // Never run this preview alongside the native Maccer event tap.
+    // Karabiner's main process may be privileged; an exclusive open still
+    // fails safely when another engine owns the chosen physical device.
+    uint32_t count = 0;
+    if (CGGetEventTapList(0, nullptr, &count) != kCGErrorSuccess || count > 4096) return true;
+    std::vector<CGEventTapInformation> taps(count);
+    if (count && CGGetEventTapList(count, taps.data(), &count) != kCGErrorSuccess) return true;
+    for (auto const &tap : taps) {
+        if (!tap.enabled || tap.tappingProcess <= 0) continue;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:tap.tappingProcess];
+        if ([app.bundleIdentifier isEqualToString:@"com.websterwh.maccer"]) return true;
+        if ([app.bundleIdentifier hasPrefix:@"org.pqrs.Karabiner-Core-Service"]) return true;
+    }
+    return false;
+}
+void removed(void *, IOReturn, void *) { lost = true; }
+void value_changed(void *, IOReturn result, void *, IOHIDValueRef value) {
+    if (result != kIOReturnSuccess || !value || !ready || failed || lost || interrupted) { lost = true; return; }
+    IOHIDElementRef element = IOHIDValueGetElement(value);
+    const auto usage = IOHIDElementGetUsage(element);
+    if (IOHIDElementGetUsagePage(element) != kHIDPage_KeyboardOrKeypad || usage > 0xffff || (usage > 0 && usage < 4)) {
+        lost = true;
+        return;
+    }
+    if (usage == 0) return;
+    const auto v = IOHIDValueGetIntegerValue(value);
+    if (v != 0 && v != 1) { lost = true; return; }
+    @autoreleasepool {
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        NSString *bundle = app.bundleIdentifier;
+        NSString *path = app.bundleURL.path;
+        if (!bundle.length) { lost = true; return; }
+        in_callback = true;
+        callback(callback_context, (uint16_t)usage, v != 0, bundle.UTF8String, path.UTF8String, (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0);
+        in_callback = false;
+    }
+}
+}
+
+int maccer_hid_list(void) {
+    @autoreleasepool { find_device(0, true); }
+    return 0;
+}
+
+void maccer_hid_abort(void) { lost = true; }
+
+bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count) {
+    if (!in_callback || !active || !ready || failed || lost || count > 32 || (count && !keys)) { lost = true; return false; }
+    reports::keyboard_input report;
+    for (unsigned bit = 0; bit < 8; ++bit) {
+        if (modifiers & (1u << bit)) report.modifiers.insert(static_cast<reports::modifier>(1u << bit));
+    }
+    for (size_t i=0; i<count; ++i) {
+        if (keys[i] < 4 || (keys[i] >= 224 && keys[i] <= 231)) { lost = true; return false; }
+        report.keys.insert(keys[i]);
+    }
+    active->async_post_report(report);
+    return true;
+}
+
+int maccer_hid_run(uint64_t wanted, void *context, MaccerHIDInput input) {
+    @autoreleasepool {
+        if (geteuid() != 0 || !gui_console_authorized()) {
+            std::fprintf(stderr, "The preview requires explicit administrator approval in the active graphical session.\n");
+            return 3;
+        }
+        if (!wanted || !input || other_remapper_active()) {
+            std::fprintf(stderr, "Stop overlapping remappers first. No keyboard was seized.\n");
+            return 4;
+        }
+        IOHIDDeviceRef device = find_device(wanted, false);
+        if (!device) { std::fprintf(stderr, "Selected external USB keyboard not found.\n"); return 5; }
+        if (!keyboard_only(device)) {
+            std::fprintf(stderr, "Mixed keyboard/consumer/vendor input interface is not supported by this preview.\n");
+            CFRelease(device);
+            return 5;
+        }
+        lost = false; ready = false; failed = false; interrupted = 0;
+        callback_context = context; callback = input;
+        pqrs::dispatcher::extra::initialize_shared_dispatcher(pqrs::osx::autorelease_pool::execute_with_autorelease_pool);
+        auto client = std::make_unique<service::client>();
+        active = client.get();
+        auto *connection = client.get();
+        client->connected.connect([connection] {
+            service::virtual_hid_keyboard_parameters params;
+            connection->async_virtual_hid_keyboard_initialize(params);
+        });
+        client->connect_failed.connect([&](const auto&) { failed = true; });
+        client->closed.connect([&] { failed = true; });
+        client->error_occurred.connect([&](const auto&) { failed = true; });
+        client->driver_version_mismatched.connect([&](bool mismatch) { if (mismatch) failed = true; });
+        client->virtual_hid_keyboard_ready.connect([&](bool value) { if (!value && ready) lost = true; ready = value; });
+        client->async_start();
+        const auto connect_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!ready && !failed && std::chrono::steady_clock::now() < connect_deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        int result = 6;
+        bool opened = false;
+        if (ready && !failed && !lost) {
+            // The driver must be ready before opening the physical device.
+            // Check for held keys while shared, then release that open before
+            // requesting exclusive ownership.
+            if (IOHIDDeviceOpen(device, kIOHIDOptionsTypeNone) == kIOReturnSuccess) {
+                const bool released = no_keys_down(device);
+                IOHIDDeviceClose(device, kIOHIDOptionsTypeNone);
+                if (released && ready && !failed && !lost && IOHIDDeviceOpen(device, kIOHIDOptionsTypeSeizeDevice) == kIOReturnSuccess) {
+                    opened = true;
+                    std::signal(SIGINT, [](int){ interrupted = 1; });
+                    std::signal(SIGTERM, [](int){ interrupted = 1; });
+                    IOHIDDeviceRegisterInputValueCallback(device, value_changed, nullptr);
+                    IOHIDDeviceRegisterRemovalCallback(device, removed, nullptr);
+                    IOHIDDeviceScheduleWithRunLoop(device, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+                    // One bounded pilot. No reconnect, no startup agent, no
+                    // automatic seizure of newly connected devices.
+                    std::fprintf(stderr, "External keyboard pilot active for at most 15 seconds.\n");
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                    while (!interrupted && !failed && !lost && ready && std::chrono::steady_clock::now() < deadline)
+                        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+                    result = (lost || failed || !ready) ? 7 : 0;
+                }
+            }
+        }
+        // Release the physical keyboard first; a failing output connection
+        // must not prevent recovery of normal physical input.
+        if (opened) {
+            IOHIDDeviceUnscheduleFromRunLoop(device, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+            IOHIDDeviceClose(device, kIOHIDOptionsTypeSeizeDevice);
+        }
+        CFRelease(device);
+        if (ready && !failed) {
+            client->async_virtual_hid_keyboard_reset();
+            client->async_virtual_hid_keyboard_terminate();
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        active = nullptr; callback = nullptr; callback_context = nullptr;
+        client.reset();
+        pqrs::dispatcher::extra::terminate_shared_dispatcher();
+        if (result == 6) std::fprintf(stderr, "Pilot did not start. Driver/device/permission not ready or a key was held.\n");
+        else std::fprintf(stderr, "Pilot stopped; physical keyboard released.\n");
+        return result;
+    }
+}

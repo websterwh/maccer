@@ -107,3 +107,7 @@ Native Maccer remains the default, driverless Core Graphics remapper. macOS Secu
 If you already use an approved external HID remapper such as Karabiner-Elements, choose **Input backend → Use external HID remapper…**. Maccer stops its own event tap entirely and remembers this choice across restarts. Use your existing external profile; Maccer does not start services, seize devices, install drivers, or change external profiles. Native rule edits are not automatically synchronized. Before returning to native Maccer, disable overlapping external remaps.
 
 **Export enabled rules for Karabiner…** saves an optional complex-modifications asset for manual review and import. Rules using the native editable-field safety check are omitted and listed explicitly rather than weakening their safeguards. Shell commands are included as configured; review before enabling. This is interoperability with an existing hardware remapper, not an independent Maccer HID implementation.
+
+### Independent HID development preview
+
+An experimental [independent HID pilot](Tools/HIDPilot/README.md) now shares Maccer's native rules and uses the standalone approved virtual HID daemon directly, without Karabiner-Elements' rule engine. It is a separately built, bounded test tool, not yet an integrated production mode. The existing default app does not seize physical devices or start a privileged helper.
