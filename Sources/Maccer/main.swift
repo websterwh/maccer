@@ -11,6 +11,7 @@ import Darwin
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let tap = EventTap()
     private let updater = ReleaseUpdater()
+    private let autoInstallItem = NSMenuItem(title: "Automatically install updates", action: #selector(toggleAutoInstall(_:)), keyEquivalent: "")
     private var instanceLock: Int32 = -1
     private let ruleStore = RuleStore()
     private var settingsWindow: NSWindow?
@@ -47,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 NSApplication.shared.terminate(nil); return
             }
         } catch { NSApplication.shared.terminate(nil); return }
-        defaults.register(defaults: ["enabled": true, "systemWide": false, "automaticUpdateChecks": true])
+        defaults.register(defaults: ["enabled": true, "systemWide": false, "automaticUpdateChecks": true, "automaticUpdateInstall": false])
         tap.enabled = defaults.bool(forKey: "enabled")
         tap.rules = ruleStore.rules
         ruleStore.onChange = { [weak self] rules in self?.tap.rules = rules; self?.refreshMenu() }
@@ -100,9 +101,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         auto.target = self
         auto.state = defaults.bool(forKey: "automaticUpdateChecks") ? .on : .off
         updatesMenu.addItem(auto)
+        autoInstallItem.target = self
+        updatesMenu.addItem(autoInstallItem)
+        add("Update status…", #selector(showUpdateStatus), to: updatesMenu)
         updatesItem.submenu = updatesMenu
         menu.addItem(updatesItem)
-        updater.configure(automatic: defaults.bool(forKey: "automaticUpdateChecks"))
+        configureUpdater()
         menu.addItem(.separator())
         add("Quit Maccer", #selector(quit), to: menu, key: "q")
         statusItem.menu = menu
@@ -125,7 +129,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let value = !defaults.bool(forKey: "automaticUpdateChecks")
         defaults.set(value, forKey: "automaticUpdateChecks")
         sender.state = value ? .on : .off
-        updater.configure(automatic: value)
+        configureUpdater()
+    }
+
+    private func configureUpdater() {
+        let checks = defaults.bool(forKey: "automaticUpdateChecks")
+        let install = defaults.bool(forKey: "automaticUpdateInstall")
+        autoInstallItem.state = install ? .on : .off
+        autoInstallItem.isEnabled = checks
+        updater.configure(automatic: checks, installAutomatically: install)
+    }
+
+    @objc private func showUpdateStatus() { updater.showStatus() }
+
+    @objc private func toggleAutoInstall(_ sender: NSMenuItem) {
+        guard defaults.bool(forKey: "automaticUpdateChecks") else { return }
+        let value = !defaults.bool(forKey: "automaticUpdateInstall")
+        if value {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Automatically install verified updates?"
+            alert.informativeText = "Maccer will download, verify, and restart itself to install new stable releases when input is idle. Local signing and signature verification remain required. Keychain or macOS privacy permissions may still require your attention."
+            alert.addButton(withTitle: "Enable automatic installation")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        defaults.set(value, forKey: "automaticUpdateInstall")
+        configureUpdater()
     }
 
     private func add(_ title: String, _ action: Selector, to menu: NSMenu, key: String = "") {
@@ -137,7 +167,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) { checkPermissions() }
 
     @objc private func workspaceActivated(_ notification: Notification) {
-        DispatchQueue.main.async { [weak self] in self?.checkPermissions() }
+        DispatchQueue.main.async { [weak self] in
+            self?.checkPermissions()
+            if notification.name == NSWorkspace.didWakeNotification { self?.updater.checkIfDue() }
+        }
     }
 
     private func checkPermissions() {

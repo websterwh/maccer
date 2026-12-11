@@ -1,4 +1,6 @@
 import AppKit
+import Carbon
+import CoreGraphics
 import CryptoKit
 import Foundation
 import MaccerCore
@@ -8,7 +10,14 @@ final class ReleaseUpdater {
     private let repo = "websterwh/maccer"
     private var timer: Timer?
     private var busy = false
-    private var offeredTag: String?
+    private var schedule = UpdateSchedule()
+    private var automaticInstall = false
+    private var progress = ""
+    private let defaults = UserDefaults.standard
+    private var receipt: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Maccer/update-result.txt")
+    }
     private let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
@@ -24,22 +33,66 @@ final class ReleaseUpdater {
         struct Asset: Decodable { let name: String; let browser_download_url: URL }
     }
 
-    func configure(automatic: Bool) {
+    func configure(automatic: Bool, installAutomatically: Bool = false) {
+        consumeInstallReceipt()
         timer?.invalidate()
         timer = nil
+        automaticInstall = automatic && installAutomatically
+        schedule.configure(enabled: automatic, now: Date())
         guard automatic else { return }
-        let next = Timer(timeInterval: 86400, repeats: true) { [weak self] _ in self?.check(manual: false) }
+        let next = Timer(timeInterval: 300, repeats: true) { [weak self] _ in self?.checkIfDue() }
         timer = next
         RunLoop.main.add(next, forMode: .common)
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, self.timer != nil else { return }
-            self.check(manual: false)
+            self.checkIfDue()
         }
     }
 
+    func checkIfDue() {
+        if schedule.isDue(at: Date()) { check(manual: false) }
+    }
+
+    private func record(_ result: String) {
+        defaults.set(Date(), forKey: "lastUpdateCheck")
+        defaults.set(result, forKey: "lastUpdateResult")
+    }
+
+    private func consumeInstallReceipt() {
+        if let result = try? String(contentsOf: receipt, encoding: .utf8) {
+            defaults.set(result.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "lastUpdateInstallResult")
+            try? FileManager.default.removeItem(at: receipt)
+        }
+    }
+
+    func showStatus() {
+        consumeInstallReceipt()
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        let last = (defaults.object(forKey: "lastUpdateCheck") as? Date).map(formatter.string(from:)) ?? "Not checked yet"
+        let next = schedule.nextCheck.map(formatter.string(from:)) ?? "Automatic checks off"
+        let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown"
+        let result = busy ? progress : defaults.string(forKey: "lastUpdateResult") ?? "No result recorded"
+        let installation = defaults.string(forKey: "lastUpdateInstallResult").map { "\n\nLast installation: \($0)" } ?? ""
+        inform("Maccer update status", "Installed: \(current)\nLast check: \(last)\nNext check: \(next)\nAutomatic installation: \(automaticInstall ? "On" : "Off — ask before installing")\n\n\(result)" + installation)
+    }
+
+    private func idleForUpdate() -> Bool {
+        !IsSecureEventInputEnabled() &&
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) >= 60 &&
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown) >= 60 &&
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .rightMouseDown) >= 60 &&
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .scrollWheel) >= 60
+    }
+
     func check(manual: Bool) {
-        guard !busy else { return }
+        guard !busy else {
+            if manual { inform("Update already in progress", progress) }
+            return
+        }
         busy = true
+        progress = "Checking GitHub for the latest release…"
         let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -52,50 +105,74 @@ final class ReleaseUpdater {
                       names.contains("Maccer.zip"), names.contains("Maccer.zip.sha256") else {
                     throw RuleError.invalid("No complete stable release is available.")
                 }
+                self.schedule.completed(success: true, now: Date())
                 guard latest > installed else {
+                    self.record("Up to date — latest stable release: \(release.tag_name)")
                     if manual { self.inform("Maccer is up to date", "Installed version: \(current)") }
                     return
                 }
-                guard manual || (self.timer != nil && self.offeredTag != release.tag_name) else { return }
-                self.offeredTag = release.tag_name
-                self.offer(release)
+                self.record("Update available: \(release.tag_name)")
+                guard manual || (self.timer != nil && self.schedule.canOffer(tag: release.tag_name, now: Date())) else { return }
+                if !manual && (IsSecureEventInputEnabled() || (self.automaticInstall && !self.idleForUpdate())) {
+                    self.record("Update available: \(release.tag_name) — waiting for idle input")
+                    self.schedule.retrySoon(now: Date())
+                    return
+                }
+                await self.offer(release, ask: manual || !self.automaticInstall)
             } catch {
+                self.schedule.completed(success: false, now: Date())
+                self.record("Check failed: \(error.localizedDescription)")
                 if manual { self.inform("Could not check for updates", error.localizedDescription) }
             }
         }
     }
 
-    private func offer(_ release: Release) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Maccer \(release.tag_name) is available"
-        let local = (try? LocalSigning.fingerprint(Bundle.main.bundleURL)) != nil
-        let signingNote = local
-            ? "\n\nThis copy uses your Maccer Local Signing certificate. The updater will re-sign the verified download with that exact local identity before installing it. Keychain may request approval."
-            : "\n\nAd-hoc signed builds may require renewed macOS privacy permission after an update."
-        alert.informativeText = "Download the GitHub release, verify its checksum and code signature, then install and restart Maccer? Your remapping configuration stays in Application Support." + signingNote
-        alert.addButton(withTitle: "Download and install")
-        alert.addButton(withTitle: "Later")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+    @MainActor private func offer(_ release: Release, ask: Bool) async {
+        if ask {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Maccer \(release.tag_name) is available"
+            let local = (try? LocalSigning.fingerprint(Bundle.main.bundleURL)) != nil
+            let signingNote = local
+                ? "\n\nThis copy uses your Maccer Local Signing certificate. The updater will re-sign the verified download with that exact local identity before installing it. Keychain may request approval."
+                : "\n\nAd-hoc signed builds may require renewed macOS privacy permission after an update."
+            alert.informativeText = "Download the GitHub release, verify its checksum and code signature, then install and restart Maccer? Your remapping configuration stays in Application Support." + signingNote
+            alert.addButton(withTitle: "Download and install")
+            alert.addButton(withTitle: "Later")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                schedule.postpone(tag: release.tag_name, now: Date())
+                record("Update available: \(release.tag_name) — postponed")
+                return
+            }
+        }
         let installed = Bundle.main.bundleURL.standardizedFileURL
         let pid = ProcessInfo.processInfo.processIdentifier
-        // check() clears busy on returning; set it again on the next run-loop turn.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.busy else { return }
-            self.busy = true
-            Task { @MainActor in
-                defer { self.busy = false }
-                do {
-                    let stage = try await self.prepare(release, installed: installed)
-                    do {
-                        try self.install(stage: stage, installed: installed, pid: pid)
-                        NSApp.terminate(nil)
-                    } catch {
-                        try? FileManager.default.removeItem(at: stage)
-                        throw error
-                    }
-                } catch { self.inform("Could not install update", error.localizedDescription) }
+        guard ask || (automaticInstall && idleForUpdate()) else {
+            schedule.retrySoon(now: Date())
+            return
+        }
+        progress = "Downloading and verifying \(release.tag_name)…"
+        do {
+            let stage = try await prepare(release, installed: installed)
+            do {
+                if !ask && (!automaticInstall || !idleForUpdate()) {
+                    try? FileManager.default.removeItem(at: stage)
+                    record("Update verified; installation deferred until idle")
+                    schedule.retrySoon(now: Date())
+                    return
+                }
+                try install(stage: stage, installed: installed, pid: pid)
+                defaults.set("Installation started: \(release.tag_name)", forKey: "lastUpdateInstallResult")
+                NSApp.terminate(nil)
+            } catch {
+                try? FileManager.default.removeItem(at: stage)
+                throw error
             }
+        } catch {
+            defaults.set("Installation failed: \(error.localizedDescription)", forKey: "lastUpdateInstallResult")
+            record("Installation failed: \(error.localizedDescription)")
+            schedule.completed(success: false, now: Date())
+            if ask { inform("Could not install update", error.localizedDescription) }
         }
     }
 
@@ -107,23 +184,16 @@ final class ReleaseUpdater {
     }
 
     private func latestRelease(current: String) async throws -> Release {
-        do {
-            let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
-            var req = request(url, current: current)
-            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            let (data, response) = try await session.data(for: req)
-            try Self.checkResponse(response, stage: "Release API")
-            return try JSONDecoder().decode(Release.self, from: data)
-        } catch {
-            let apiError = error.localizedDescription
-            // GitHub's public latest-release page redirects to the stable tag.
-            // It does not need a token or the REST API's anonymous rate budget.
+        // Prefer the public stable release page, which does not consume
+        // the anonymous REST API request quota. Some networks block HEAD.
+        var errors: [String] = []
+        for method in ["HEAD", "GET"] {
             do {
                 let url = URL(string: "https://github.com/\(repo)/releases/latest")!
                 var req = request(url, current: current)
-                req.httpMethod = "HEAD"
+                req.httpMethod = method
                 let (_, response) = try await session.data(for: req)
-                try Self.checkResponse(response, stage: "Release page fallback")
+                try Self.checkResponse(response, stage: "Release page (\(method))")
                 guard let finalURL = response.url,
                       let tag = ReleaseVersion.githubReleaseTag(finalURL, repository: repo) else {
                     throw RuleError.invalid("GitHub did not redirect to a valid stable release tag.")
@@ -133,8 +203,19 @@ final class ReleaseUpdater {
                 }
                 return Release(tag_name: tag, draft: false, prerelease: false, assets: assets)
             } catch {
-                throw RuleError.invalid("\(apiError)\n\nFallback: \(error.localizedDescription)")
+                errors.append(error.localizedDescription)
             }
+        }
+        do {
+            let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
+            var req = request(url, current: current)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await session.data(for: req)
+            try Self.checkResponse(response, stage: "Release API fallback")
+            return try JSONDecoder().decode(Release.self, from: data)
+        } catch {
+            errors.append(error.localizedDescription)
+            throw RuleError.invalid(errors.joined(separator: "\n\n"))
         }
     }
 
@@ -247,21 +328,31 @@ final class ReleaseUpdater {
         // The helper waits for this process to release its input tap and lock.
         let script = """
         set -eu
-        pid="$1"; stage="$2"; app="$3"
+        pid="$1"; stage="$2"; app="$3"; receipt="$4"
         new="$stage/extracted/Maccer.app"
         backup="$stage/previous.app"
+        report_failure() {
+          printf '%s\\n' "$1" > "$receipt" || true
+        }
         i=0
         while /bin/kill -0 "$pid" 2>/dev/null; do
-          i=$((i+1)); [ "$i" -lt 150 ] || exit 1
+          i=$((i+1)); [ "$i" -lt 150 ] || { report_failure "Installation failed: Maccer did not exit."; exit 1; }
           /bin/sleep 0.2
         done
-        /bin/mv "$app" "$backup"
+        if ! /bin/mv "$app" "$backup"; then
+          report_failure "Installation failed: could not move the installed app."
+          /usr/bin/open -n "$app" || true
+          exit 1
+        fi
         if ! /bin/mv "$new" "$app"; then
+          report_failure "Installation failed: could not move the replacement app. Previous copy: $backup"
           /bin/mv "$backup" "$app"
           /usr/bin/open -n "$app" || true
           exit 1
         fi
+        report_failure "Replacement installed; restart requested."
         if ! /usr/bin/open -n "$app"; then
+          report_failure "Installation failed: Launch Services rejected the replacement. Previous copy: $backup"
           /bin/mv "$app" "$stage/failed.app"
           /bin/mv "$backup" "$app"
           /usr/bin/open -n "$app" || true
@@ -270,8 +361,9 @@ final class ReleaseUpdater {
         /bin/rm -rf "$stage"
         """
         let process = Process()
+        try FileManager.default.createDirectory(at: receipt.deletingLastPathComponent(), withIntermediateDirectories: true)
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", script, "maccer-update", String(pid), stage.path, installed.path]
+        process.arguments = ["-c", script, "maccer-update", String(pid), stage.path, installed.path, receipt.path]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

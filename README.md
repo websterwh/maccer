@@ -69,7 +69,7 @@ Pause remapping prevents new remaps while finishing any previously mapped key re
 
 Stable releases are automatically published to GitHub Releases after a successful main-branch build, with a universal ZIP and SHA-256 checksum. Increment the bundle version before publishing a new release. Existing tags/releases are not overwritten.
 
-Menu bar → Updates → Check for updates uses GitHub's public release API directly. Optional automatic checks run after startup and daily; installation requires approval. No GitHub token, gh CLI, or account is required. Downloads are checksum-verified, the app bundle identifier/version and code signature are checked, and Developer ID installs require an update signed by the same Apple team. The installer replaces the installed app after Maccer exits, preserves Application Support, and restores the previous bundle if replacement or Launch Services opening fails. Install in a writable Applications folder. Ad-hoc builds are not independently publisher-signed; the updater trusts the official HTTPS repository release and its checksum.
+Menu bar → Updates → Check for updates prefers GitHub's public latest-release page, with the REST API as a fallback. Automatic checks run after startup, hourly, and after wake when due; temporary failures retry after 15 minutes. Update status shows the last result, next check, and installation result. Installation asks for approval by default. Optionally enable automatic installation in the Updates menu; it waits for idle input and skips Secure Input sessions. No GitHub token, gh CLI, or account is required. Downloads are checksum-verified, the app bundle identifier/version and code signature are checked, and Developer ID installs require an update signed by the same Apple team. The installer replaces the installed app after Maccer exits, preserves Application Support, and restores the previous bundle if replacement or Launch Services opening fails. Install in a writable Applications folder. Ad-hoc builds are not independently publisher-signed; the updater trusts the official HTTPS repository release and its checksum.
 
 ### Persistent macOS permissions
 
@@ -95,7 +95,7 @@ Future updater installations of verified ad-hoc GitHub releases use the installe
 
 This feature is opt-in by signing the installed copy. It never edits TCC, creates signing keys, changes trust settings, or exports credentials.
 
-Update checks bypass local HTTP caches. If the public REST API fails, Maccer resolves the official GitHub latest-release page to a validated stable tag instead. Checksum, ZIP, signature and local signing continuity checks still apply. Errors identify the request stage and HTTP status; the fallback does not bypass release validation.
+Update checks bypass local HTTP caches. Maccer resolves the official GitHub latest-release page to a validated stable tag before using the anonymous REST API quota. Checksum, ZIP, signature and local signing continuity checks still apply. Errors identify the request stage and HTTP status; the fallback does not bypass release validation.
 
 Permission status is always available in the menu and distinguishes Accessibility, Input Monitoring, event posting and a running keyboard event tap. A warning icon indicates incomplete authorization. If the Input Monitoring request does not grant access, Maccer displays the actual status and links to the privacy panes.
 
