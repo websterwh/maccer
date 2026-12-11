@@ -503,7 +503,9 @@ final class EventTap {
             return event
         }
         let legacyClick = stroke.kind == "mouse" && stroke.code == 0 && stroke.modifiers & Modifiers.control != 0
-        guard legacyClick || index[key] != nil else {
+        // Ordinary clicks and non-matching keystrokes should not perform
+        // foreground-app IPC or accessibility queries in the input callback.
+        guard legacyClick || index[key]?.contains(where: { $0.rule.matches(stroke) }) == true else {
             return event
         }
         let app = NSWorkspace.shared.frontmostApplication
