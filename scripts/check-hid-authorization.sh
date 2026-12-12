@@ -5,6 +5,12 @@ if [[ "$(id -u)" == 0 ]]; then
   echo "Run only as the logged-in GUI user; never sudo." >&2
   exit 3
 fi
+# A clean runner has never launched the GUI, which normally creates
+# the permit parent. Never replace, chmod or remove an existing directory.
+support="$HOME/Library/Application Support/Maccer"
+if [[ ! -d "$support" ]]; then
+  (umask 077; mkdir -p "$support")
+fi
 swift build --target MaccerUserActions
 bin="$(swift build --show-bin-path)"
 out="$(mktemp -d "${TMPDIR:-/tmp}/maccer-authorization-smoke.XXXXXXXX")"
