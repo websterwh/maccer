@@ -9,9 +9,12 @@
 #include <condition_variable>
 #include <mutex>
 #include <set>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <cerrno>
+#include <limits>
+#include <string>
 #include <vector>
 #include <filesystem>
 #include <csignal>
@@ -24,6 +27,7 @@
 #include <sys/stat.h>
 #include <pwd.h>
 #include <libproc.h>
+#include <bsm/audit.h>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 
@@ -37,6 +41,13 @@ service::client *active = nullptr;
 void *callback_context = nullptr;
 MaccerHIDInput callback = nullptr;
 bool in_callback = false;
+bool posted_fn = false;
+
+bool protected_foreground(NSString *bundle) {
+    return !bundle.length || [@[@"com.websterwh.maccer", @"com.apple.systempreferences", @"com.apple.SecurityAgent",
+             @"com.apple.loginwindow", @"com.apple.CoreServicesUIAgent",
+             @"com.apple.UserNotificationCenter"] containsObject:bundle];
+}
 
 struct Device {
     uint64_t id;
@@ -194,14 +205,28 @@ bool no_keys_down(IOHIDDeviceRef device) {
     return result;
 }
 bool gui_console_authorized() {
-    // Do not run as a persistent system daemon or from another user's session.
+    // Sudo must inherit the actively logged-in user's audit/WindowServer
+    // session. Console UID alone would admit a helper from a different login.
     uid_t uid = 0;
     CFStringRef user = SCDynamicStoreCopyConsoleUser(nullptr, &uid, nullptr);
     if (!user) return false;
     CFRelease(user);
     const char *sudo_uid = getenv("SUDO_UID");
     if (!sudo_uid || uid == 0 || std::to_string(uid) != sudo_uid) return false;
-    return NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.length > 0;
+    auditinfo_addr_t audit {};
+    if (getaudit_addr(&audit, sizeof(audit)) != 0 || audit.ai_asid <= 0) return false;
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) return false;
+    auto on_console = CFDictionaryGetValue(session, kCGSessionOnConsoleKey);
+    auto logged_in = CFDictionaryGetValue(session, kCGSessionLoginDoneKey);
+    auto session_uid = CFDictionaryGetValue(session, kCGSessionUserIDKey);
+    int32_t graphical_uid = -1;
+    bool valid = on_console == kCFBooleanTrue && logged_in == kCFBooleanTrue && session_uid &&
+        CFGetTypeID(session_uid) == CFNumberGetTypeID() &&
+        CFNumberGetValue(static_cast<CFNumberRef>(session_uid), kCFNumberSInt32Type, &graphical_uid) &&
+        graphical_uid == static_cast<int32_t>(uid);
+    CFRelease(session);
+    return valid && NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.length > 0;
 }
 struct BackendLease {
     int fd = -1;
@@ -226,37 +251,132 @@ struct BackendLease {
     ~BackendLease() { if (fd >= 0) close(fd); }
 };
 
-// The app holds this permit for the session. Merely having a copied
-// administrator command is not sufficient to open input after it quits.
+bool decimal_number(const std::string &value, uint64_t &number) {
+    if (value.empty()) return false;
+    number = 0;
+    for (char c : value) {
+        if (c < '0' || c > '9') return false;
+        const auto digit = static_cast<unsigned>(c - '0');
+        if (number > (std::numeric_limits<uint64_t>::max() - digit) / 10) return false;
+        number = number * 10 + digit;
+    }
+    return true;
+}
+bool sha256_hex(const std::string &value) {
+    if (value.size() != 64) return false;
+    for (char c : value) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
+}
+
+// The app locks the entire permit with a POSIX record lock, which identifies
+// its owning PID via F_GETLK. A token file locked by another user process is
+// insufficient. The separate flock serializes the helper's one-time claim.
 struct SessionPermit {
     int fd = -1;
-    bool open_for(const char *token) {
+    pid_t app_pid = -1;
+    uint64_t expiry = 0;
+    au_asid_t audit_session = -1;
+    dev_t device = 0;
+    ino_t inode = 0;
+    std::string path;
+    std::string claimed_record;
+
+    bool owner_lock_valid() const {
+        struct flock owner {};
+        owner.l_type = F_WRLCK;
+        owner.l_whence = SEEK_SET;
+        return fcntl(fd, F_GETLK, &owner) == 0 && owner.l_type == F_WRLCK &&
+            owner.l_pid == app_pid;
+    }
+    bool valid() const {
+        if (fd < 0 || !owner_lock_valid()) return false;
+        struct stat info {}, named {};
+        if (fstat(fd, &info) != 0 || lstat(path.c_str(), &named) != 0 ||
+            info.st_dev != device || info.st_ino != inode || info.st_nlink != 1 ||
+            named.st_dev != device || named.st_ino != inode ||
+            info.st_size != static_cast<off_t>(claimed_record.size())) return false;
+        char bytes[512] {};
+        if (claimed_record.size() >= sizeof(bytes) ||
+            pread(fd, bytes, claimed_record.size(), 0) != static_cast<ssize_t>(claimed_record.size()) ||
+            std::memcmp(bytes, claimed_record.data(), claimed_record.size()) != 0) return false;
+        const auto now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        return now != 0 && now < expiry;
+    }
+    bool open_for(const char *token, const uint64_t *wanted, size_t count,
+                  const char *rules_path_digest, const char *rules_data_digest,
+                  bool consume = true) {
         if (!token || std::strlen(token) != 36) return false;
         for (size_t i=0; i<36; ++i) {
             const char c = token[i];
             const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
             if (dash ? c != '-' : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
         }
+        if (!wanted || count == 0 || count > 4 || !rules_path_digest || !rules_data_digest ||
+            !sha256_hex(rules_path_digest) || !sha256_hex(rules_data_digest)) return false;
         uid_t uid = 0;
         CFStringRef user = SCDynamicStoreCopyConsoleUser(nullptr, &uid, nullptr);
         if (!user) return false;
         CFRelease(user);
         auto *account = uid ? getpwuid(uid) : nullptr;
         if (!account || !account->pw_dir) return false;
-        const auto path = std::string(account->pw_dir) + "/Library/Application Support/Maccer/hid-session-" + token + ".lock";
-        fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        path = std::string(account->pw_dir) + "/Library/Application Support/Maccer/hid-session-" + token + ".lock";
+        fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd < 0) return false;
-        struct stat info {};
+        struct stat info {}, named {};
         if (fstat(fd, &info) != 0 || info.st_uid != uid || !S_ISREG(info.st_mode) ||
-            info.st_nlink != 1 || info.st_size != 0 || (info.st_mode & 077) != 0) return false;
+            info.st_nlink != 1 || info.st_size < 150 || info.st_size >= 512 ||
+            (info.st_mode & 0777) != 0600 || lstat(path.c_str(), &named) != 0 ||
+            named.st_dev != info.st_dev || named.st_ino != info.st_ino ||
+            flock(fd, LOCK_EX | LOCK_NB) != 0) return false;
+        device = info.st_dev;
+        inode = info.st_ino;
+        std::string record(static_cast<size_t>(info.st_size), '\0');
+        if (pread(fd, record.data(), record.size(), 0) != static_cast<ssize_t>(record.size()) ||
+            record.back() != '\n' || record.find('\n') != record.size() - 1) return false;
+        record.pop_back();
+        std::vector<std::string> fields;
+        size_t previous = 0;
+        for (size_t i = 0; i <= record.size(); ++i) {
+            if (i == record.size() || record[i] == '|') {
+                fields.emplace_back(record.substr(previous, i - previous));
+                previous = i + 1;
+            }
+        }
+        if (fields.size() != 9 || fields[0] != "0" || fields[1] != "maccer-hid-v2" ||
+            !sha256_hex(fields[7]) || !sha256_hex(fields[8]) ||
+            fields[7] != rules_path_digest || fields[8] != rules_data_digest) return false;
+        uint64_t claimed_uid = 0, claimed_pid = 0, claimed_session = 0;
+        if (!decimal_number(fields[2], claimed_uid) || claimed_uid != uid ||
+            !decimal_number(fields[3], claimed_pid) || claimed_pid == 0 || claimed_pid > INT32_MAX ||
+            !decimal_number(fields[4], claimed_session) || claimed_session == 0 ||
+            claimed_session > INT32_MAX || !decimal_number(fields[5], expiry)) return false;
+        app_pid = static_cast<pid_t>(claimed_pid);
+        audit_session = static_cast<au_asid_t>(claimed_session);
+        std::vector<uint64_t> requested(wanted, wanted + count);
+        std::sort(requested.begin(), requested.end());
+        std::string ids;
+        for (auto id : requested) {
+            if (!id) return false;
+            if (!ids.empty()) ids += ',';
+            ids += std::to_string(id);
+        }
+        if (ids != fields[6] || !owner_lock_valid()) return false;
+        struct proc_bsdinfo process {};
+        if (proc_pidinfo(app_pid, PROC_PIDTBSDINFO, 0, &process, sizeof(process)) != sizeof(process) ||
+            process.pbi_uid != uid) return false;
+        auditinfo_addr_t audit {};
+        if (getaudit_addr(&audit, sizeof(audit)) != 0 || audit.ai_asid != audit_session) return false;
+        // An inspection only authenticates the live app PID. Claiming is
+        // delayed until run(), so a failed broker connection cannot expend
+        // the single-use permit. Both paths check the exact original record.
+        claimed_record = record + "\n";
+        if (consume) {
+            // Holding flock prevents another helper from racing this marker.
+            const char consumed = '1';
+            if (pwrite(fd, &consumed, 1, 0) != 1) return false;
+            claimed_record[0] = consumed;
+        }
         return valid();
-    }
-    bool valid() {
-        struct stat info {};
-        if (fd < 0 || fstat(fd, &info) != 0 || info.st_nlink != 1) return false;
-        // A free lock means the owning app exited or revoked the permit.
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) { flock(fd, LOCK_UN); return false; }
-        return errno == EWOULDBLOCK;
     }
     ~SessionPermit() { if (fd >= 0) close(fd); }
 };
@@ -315,9 +435,7 @@ void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef 
         NSString *path = app.bundleURL.path;
         // In protected system UI, release all devices rather than relying on
         // a remapping decision made in an administrator process.
-        if (!bundle.length || [@[@"com.websterwh.maccer", @"com.apple.systempreferences", @"com.apple.SecurityAgent",
-             @"com.apple.loginwindow", @"com.apple.CoreServicesUIAgent",
-             @"com.apple.UserNotificationCenter"] containsObject:bundle]) { lost = true; return; }
+        if (protected_foreground(bundle)) { lost = true; return; }
         in_callback = true;
         callback(callback_context, device->id, route, (uint16_t)usage, v, bundle.UTF8String, path.UTF8String, (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0);
         in_callback = false;
@@ -330,9 +448,20 @@ int maccer_hid_list(void) {
     return 0;
 }
 
+int32_t maccer_hid_permit_owner_pid(const uint64_t *wanted, size_t count,
+                                    const char *session_token, const char *rules_path_digest,
+                                    const char *rules_data_digest) {
+    @autoreleasepool {
+        if (geteuid() != 0 || !gui_console_authorized()) return 0;
+        SessionPermit permit;
+        return permit.open_for(session_token, wanted, count, rules_path_digest,
+                               rules_data_digest, false) ? permit.app_pid : 0;
+    }
+}
+
 void maccer_hid_abort(void) { lost = true; }
 
-bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count) {
+bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count, bool fn) {
     if (!in_callback || !active || !ready || failed || lost || count > 32 || (count && !keys)) { lost = true; return false; }
     reports::keyboard_input report;
     for (unsigned bit = 0; bit < 8; ++bit) {
@@ -342,7 +471,20 @@ bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count) {
         if (keys[i] < 4 || (keys[i] >= 224 && keys[i] <= 231)) { lost = true; return false; }
         report.keys.insert(keys[i]);
     }
+    // Fn is an Apple top-case HID usage, separate from the eight keyboard
+    // modifier bits. Send presses before associated keys, and release held
+    // keys before releasing Fn, preserving the intended chord boundaries.
+    if (fn && !posted_fn) {
+        reports::apple_vendor_top_case_input top_case;
+        top_case.keys.insert(static_cast<uint16_t>(type_safe::get(pqrs::hid::usage::apple_vendor_top_case::keyboard_fn)));
+        active->async_post_report(top_case);
+    }
     active->async_post_report(report);
+    if (!fn && posted_fn) {
+        reports::apple_vendor_top_case_input neutral;
+        active->async_post_report(neutral);
+    }
+    posted_fn = fn;
     return true;
 }
 
@@ -377,16 +519,20 @@ bool maccer_hid_post_pointer(uint32_t buttons, int8_t x, int8_t y, int8_t wheel,
     return true;
 }
 
-int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_token, void *context, MaccerHIDInput input) {
+int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_token,
+                   const char *rules_path_digest, const char *rules_data_digest,
+                   void *context, MaccerHIDInput input, MaccerHIDTick tick) {
     @autoreleasepool {
         if (geteuid() != 0 || !gui_console_authorized()) {
             std::fprintf(stderr, "The preview requires explicit administrator approval in the active graphical session.\n");
             return 3;
         }
         SessionPermit permit;
-        if (!permit.open_for(session_token)) { std::fprintf(stderr, "No live Maccer session authorization.\n"); return 4; }
+        if (!permit.open_for(session_token, wanted, count, rules_path_digest, rules_data_digest)) {
+            std::fprintf(stderr, "No live Maccer session authorization for these devices and rules.\n"); return 4;
+        }
         BackendLease lease;
-        if (!wanted || count == 0 || count > 4 || !input || !lease.acquire() || other_remapper_active() || karabiner_core_present()) {
+        if (!wanted || count == 0 || count > 4 || !input || !tick || !lease.acquire() || other_remapper_active() || karabiner_core_present()) {
             std::fprintf(stderr, "Stop overlapping remappers first. No keyboard was seized.\n");
             return 4;
         }
@@ -410,7 +556,7 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         if (!needs_keyboard) { std::fprintf(stderr, "Select at least one supported keyboard interface.\n"); return 5; }
         // All selected interfaces have been resolved, but none opened yet.
         HardDeadline watchdog;
-        lost = false; ready = false; pointing_ready = false; failed = false; interrupted = 0;
+        lost = false; ready = false; pointing_ready = false; failed = false; interrupted = 0; posted_fn = false;
         std::signal(SIGINT, [](int){ interrupted = 1; });
         std::signal(SIGTERM, [](int){ interrupted = 1; });
         callback_context = context; callback = input;
@@ -459,6 +605,7 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             std::fprintf(stderr, "External keyboard preview active for at most 15 seconds.\n");
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             auto next_check = std::chrono::steady_clock::now();
+            auto next_tick = std::chrono::steady_clock::now();
             while (!interrupted && !failed && !lost && ready && std::chrono::steady_clock::now() < deadline) {
                 if (std::chrono::steady_clock::now() >= next_check) {
                     // Detect newly competing engines and session changes.
@@ -470,6 +617,24 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
                 }
                 if (!permit.valid()) { lost = true; break; }
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+                if (interrupted || failed || lost || !ready || !permit.valid()) break;
+                if (std::chrono::steady_clock::now() < next_tick) continue;
+                next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+                // Re-evaluate the foreground window on each tick. A stale
+                // cached app could authorize deferred actions after an app
+                // switch or while protected system UI is in focus.
+                @autoreleasepool {
+                    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+                    NSString *bundle = app.bundleIdentifier;
+                    if (protected_foreground(bundle)) { lost = true; }
+                    else {
+                        NSString *path = app.bundleURL.path;
+                        in_callback = true;
+                        tick(context, bundle.UTF8String, path.UTF8String,
+                             (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0);
+                        in_callback = false;
+                    }
+                }
             }
             result = (lost || failed || !ready) ? 7 : 0;
         }
@@ -479,6 +644,11 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         for (auto &d : devices) d->release();
         devices.clear();
         if (ready && !failed) {
+            // Explicitly neutralize the Apple Fn usage on every shutdown,
+            // including aborts, before resetting and terminating the device.
+            reports::apple_vendor_top_case_input neutral_fn;
+            client->async_post_report(neutral_fn);
+            posted_fn = false;
             if (needs_pointing && pointing_ready) { client->async_virtual_hid_pointing_reset(); client->async_virtual_hid_pointing_terminate(); }
             client->async_virtual_hid_keyboard_reset();
             client->async_virtual_hid_keyboard_terminate();

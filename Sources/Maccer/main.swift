@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var previewRecovery: HIDPreviewRecovery?
     private var previewTimer: Timer?
     private var sessionPermit: HIDSessionPermit?
+    private var actionBroker: HIDUserActionBroker?
     private let externalModeItem = NSMenuItem(title: "Use external HID remapper…", action: #selector(toggleExternalMode), keyEquivalent: "")
     private let independentHIDItem = NSMenuItem(title: "Independent HID preview…", action: #selector(toggleIndependentHID), keyEquivalent: "")
     private var independentHIDMode: Bool { defaults.bool(forKey: "independentHIDPreview") }
@@ -66,7 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tap.rules = ruleStore.rules
         ruleStore.onChange = { [weak self] rules in
             guard let self else { return }
-            self.sessionPermit?.revoke()
+            self.revokeHIDSession()
             self.tap.rules = rules
             self.refreshMenu()
         }
@@ -143,7 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         permissionRetry?.invalidate()
         previewTimer?.invalidate()
-        sessionPermit?.revoke()
+        revokeHIDSession()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         tap.stop()
         if instanceLock >= 0 { close(instanceLock); instanceLock = -1 }
@@ -210,13 +211,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func workspaceWillSleep(_ notification: Notification) {
         sleeping = true
-        sessionPermit?.revoke()
+        revokeHIDSession()
         tap.stop()
     }
 
     @objc private func workspaceSessionChanged(_ notification: Notification) {
         sessionActive = notification.name == NSWorkspace.sessionDidBecomeActiveNotification
-        if !sessionActive { sessionPermit?.revoke() }
+        if !sessionActive { revokeHIDSession() }
         checkPermissions()
     }
 
@@ -394,7 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             if self.independentHIDMode {
                 let lease = HIDBackendLock()
-                self.sessionPermit?.revoke()
+                self.revokeHIDSession()
                 guard lease.acquire() else {
                     // The running helper sees the revoked session and exits.
                     // The existing recovery timer waits for ownership release.
@@ -457,10 +458,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if restore { endIndependentPreview() }
     }
 
+    private func revokeHIDSession() {
+        actionBroker?.revoke()
+        actionBroker = nil
+        sessionPermit?.revoke()
+        sessionPermit = nil
+    }
+
     private func endIndependentPreview() {
         previewTimer?.invalidate(); previewTimer = nil
         previewRecovery = nil
-        sessionPermit?.revoke(); sessionPermit = nil
+        revokeHIDSession()
         defaults.set(false, forKey: "independentHIDPreview")
         tap.clearInterruption()
         checkPermissions()
@@ -483,7 +491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Independent HID — supervised preview"
-        alert.informativeText = "Select up to four supported external USB keyboard/pointer interfaces, including at least one keyboard. Leave separate working keyboard and pointer recovery inputs unselected. Stop Karabiner Core-Service first. The preview lasts at most 15 seconds. Selected pointer interfaces support basic button-to-button remaps; advanced system actions remain unavailable. Maccer copies an administrator command but will not run it. Native remapping resumes when the helper exits or the authorization window expires."
+        alert.informativeText = "Select up to four supported external USB keyboard/pointer interfaces, including at least one keyboard. Leave separate working keyboard and pointer recovery inputs unselected. Stop Karabiner Core-Service first. The preview lasts at most 15 seconds. Supported configured application and shell actions run only in your normal Maccer user session; focus-dependent file actions remain unavailable. Maccer copies an administrator command but will not run it. Native remapping resumes when the helper exits or the authorization window expires."
         let choices = NSStackView()
         choices.orientation = .vertical
         choices.alignment = .leading
@@ -508,11 +516,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        guard let permit = try? HIDSessionPermit() else {
+        guard let permit = try? HIDSessionPermit(registryIDs: selected, rulesURL: rules) else {
             showHIDNotice("Could not authorize a hardware session", "Native remapping is unchanged.")
             return
         }
+        guard let broker = try? HIDUserActionBroker(permit: permit) else {
+            permit.revoke()
+            showHIDNotice("Could not prepare user-session actions", "Native remapping is unchanged.")
+            return
+        }
         sessionPermit = permit
+        actionBroker = broker
         defaults.set(true, forKey: "independentHIDPreview")
         tap.stop()
         checkPermissions()
@@ -560,6 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateScope() {
+        if independentHIDMode { revokeHIDSession() }
         tap.scope = ApplicationScope(
             systemWide: defaults.bool(forKey: "systemWide"),
             identifiers: Set(selectedApps.keys)

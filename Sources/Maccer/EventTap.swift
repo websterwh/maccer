@@ -244,26 +244,7 @@ final class EventTap {
         switch name {
         case "accessibility.focused_ui_element.role_string":
             guard let app else { return "0" }
-            let ax = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(ax, 0.015)
-            var focused: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(ax, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-                  let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return "0" }
-            let element = unsafeBitCast(focused, to: AXUIElement.self)
-            AXUIElementSetMessagingTimeout(element, 0.015)
-            var role: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else { return "0" }
-            let roleName = role as? String ?? "0"
-            // Some editable controls report AXComboBox, or a non-text role
-            // with a writable selected-text attribute. Fail closed for file actions.
-            var settable: DarwinBoolean = false
-            let settableResult = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable)
-            if settableResult != .success && settableResult != .attributeUnsupported && settableResult != .noValue { return "0" }
-            if settableResult == .success && settable.boolValue {
-                return "AXTextEditable"
-            }
-            if roleName == "AXComboBox" || roleName == "AXSearchField" { return "AXTextEditable" }
-            return roleName
+            return FocusedElementRole.read(app: app) ?? "0"
         case "system.use_fkeys_as_standard_function_keys":
             return (UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.keyboard.fnState"] as? Bool ?? false) ? "1" : "0"
         default: return variables[name] ?? "0"
@@ -370,26 +351,6 @@ final class EventTap {
         return nil
     }
 
-    private func runActionProcess(executable: String, arguments: [String]) {
-        DispatchQueue.global(qos: .utility).async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            var environment = ProcessInfo.processInfo.environment
-            let defaults = ["/opt/local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-            let inherited = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-            var seen = Set<String>()
-            environment["PATH"] = (inherited + defaults).filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: ":")
-            environment["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
-            process.environment = environment
-            process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-            // Avoid collecting command output or letting a child hold a pipe open.
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            try? process.run()
-        }
-    }
-
     private func execute(_ actions: [Action], extra: UInt64, original: CGEvent, proxy: CGEventTapProxy? = nil) {
         for action in actions {
             if var stroke = action.stroke, action.kind == "stroke" {
@@ -409,19 +370,8 @@ final class EventTap {
                 if stroke.kind == "key" { emitModifiers(from: target, to: source, proxy: proxy) }
             } else if action.kind == "variable" {
                 variables[action.name] = action.value
-            } else if action.kind == "open" {
-                let id = action.value
-                DispatchQueue.main.async {
-                    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
-                    NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
-                }
-            } else if action.kind == "displaySleep" || action.kind == "missionControl" {
-                let kind = action.kind
-                runActionProcess(executable: kind == "displaySleep" ? "/usr/bin/pmset" : "/usr/bin/open",
-                    arguments: kind == "displaySleep" ? ["displaysleepnow"] : ["-a", "/System/Applications/Mission Control.app"])
-            } else if action.kind == "shell" {
-                let command = action.value
-                runActionProcess(executable: "/bin/sh", arguments: ["-c", command])
+            } else {
+                UserSessionActionExecutor.execute(action)
             }
         }
     }

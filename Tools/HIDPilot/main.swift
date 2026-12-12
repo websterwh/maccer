@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 @_cdecl("maccer_hid_classify")
 func classifyHID(_ page: UInt32, _ usage: UInt32, _ relative: Bool,
@@ -9,10 +10,54 @@ func classifyHID(_ page: UInt32, _ usage: UInt32, _ relative: Bool,
 
 private final class Pilot {
     var router: HIDInputRouter
-    init(rules: [RemapRule]) { router = HIDInputRouter(rules: rules) }
+    let socketPath: String
+    let owner: uid_t
+    let appPID: pid_t
+    init(rules: [RemapRule], socketPath: String, owner: uid_t, appPID: pid_t) {
+        router = HIDInputRouter(rules: rules, allowUserActions: true, focusResolver: { request in
+            let deadline = request.issuedAt + HIDActionSocket.timeout
+            let fd = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID, deadline: deadline)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            guard HIDActionSocket.send(request, fd: fd, deadline: deadline) else { return nil }
+            return HIDActionSocket.receiveFocusRole(fd: fd, deadline: deadline)
+        })
+        self.socketPath = socketPath
+        self.owner = owner
+        self.appPID = appPID
+    }
+
+    func send(_ request: HIDUserActionRequest) -> Bool {
+        let deadline = request.issuedAt + HIDActionSocket.timeout
+        let fd = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID, deadline: deadline)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        return HIDActionSocket.send(request, fd: fd, deadline: deadline) &&
+            HIDActionSocket.read(fd, count: 1, deadline: deadline) == [1]
+    }
+
+    func emit(_ reports: [HIDOutputReport]) {
+        guard !router.failed else { maccer_hid_abort(); return }
+        for output in reports {
+            let ok: Bool
+            switch output {
+            case .keyboard(let report):
+                ok = report.keys.withUnsafeBufferPointer { maccer_hid_post(report.modifiers, $0.baseAddress, $0.count, report.fn) }
+            case .auxiliary(.consumer(let keys)):
+                ok = keys.withUnsafeBufferPointer { maccer_hid_post_aux(HIDReportRoute.consumer.rawValue, $0.baseAddress, $0.count) }
+            case .auxiliary(.system(let keys)):
+                ok = keys.withUnsafeBufferPointer { maccer_hid_post_aux(HIDReportRoute.system.rawValue, $0.baseAddress, $0.count) }
+            case .auxiliary(.pointer(let report)):
+                ok = maccer_hid_post_pointer(report.buttons, report.x, report.y, report.wheel, report.pan)
+            case .userAction(let request):
+                ok = send(request)
+            }
+            if !ok { maccer_hid_abort(); return }
+        }
+    }
 }
 
-private func loadRules(_ path: String, owner: uid_t) throws -> [RemapRule] {
+private func loadRules(_ path: String, owner: uid_t) throws -> (rules: [RemapRule], digest: String) {
     // The approved helper may run as root. Never follow a rules-file
     // symlink, block opening a FIFO, or read an unbounded/special file.
     let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
@@ -35,7 +80,8 @@ private func loadRules(_ path: String, owner: uid_t) throws -> [RemapRule] {
     guard data.count <= limit else { throw RuleError.invalid("Rules too large") }
     let result = try RuleImporter.decode(data)
     guard result.warnings.isEmpty else { throw RuleError.invalid("Invalid rules") }
-    return result.rules
+    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    return (result.rules, digest)
 }
 
 private let args = CommandLine.arguments
@@ -44,8 +90,8 @@ if args.count == 2 && args[1] == "--list" {
 }
 if args.count == 3 && args[1] == "--check-rules" {
     do {
-        let rules = try loadRules(args[2], owner: getuid()).filter(\.enabled)
-        let supported = rules.filter { HIDKeyboardEngine.supports($0) || HIDInputRouter.supportsPointer($0) }.count
+        let rules = try loadRules(args[2], owner: getuid()).rules.filter(\.enabled)
+        let supported = rules.filter { HIDKeyboardEngine.supports($0, allowUserActions: true, allowFocus: true) || HIDInputRouter.supportsPointer($0) }.count
         print("Enabled rules: \(rules.count); structurally supported: \(supported); not supported: \(rules.count - supported)")
         print("Structural compatibility only. No input devices opened and no actions executed.")
         exit(0)
@@ -69,31 +115,39 @@ guard geteuid() == 0,
     exit(3)
 }
 do {
-    let rules = try loadRules(args[3], owner: owner)
-    let pilot = Pilot(rules: rules)
+    let loaded = try loadRules(args[3], owner: owner)
+    let pathDigest = SHA256.hash(data: Data(args[3].utf8)).map { String(format: "%02x", $0) }.joined()
+    let appPID = ids.withUnsafeBufferPointer { selected in
+        maccer_hid_permit_owner_pid(selected.baseAddress, selected.count, args[4], pathDigest, loaded.digest)
+    }
+    guard appPID > 0, let directory = HIDActionSocket.directory(uid: owner, token: args[4]) else {
+        fputs("No live scoped application authorization. No input was opened.\n", stderr)
+        exit(4)
+    }
+    let socketPath = directory + "/actions.sock"
+    let probe = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID,
+                                        deadline: ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout)
+    guard probe >= 0 else {
+        fputs("Authorized user-session broker unavailable. No input was opened.\n", stderr)
+        exit(4)
+    }
+    close(probe)
+    let pilot = Pilot(rules: loaded.rules, socketPath: socketPath, owner: owner, appPID: appPID)
     let result = ids.withUnsafeBufferPointer { selected in
-        maccer_hid_run(selected.baseAddress, selected.count, args[4], Unmanaged.passUnretained(pilot).toOpaque()) { context, device, rawRoute, usage, value, bundle, path, capsLock in
+        maccer_hid_run(selected.baseAddress, selected.count, args[4], pathDigest, loaded.digest, Unmanaged.passUnretained(pilot).toOpaque(), { context, device, rawRoute, usage, value, bundle, path, capsLock in
             guard let context else { maccer_hid_abort(); return }
             let p = Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue()
             let app = bundle.map { HIDApplicationContext(bundle: String(cString: $0), path: path.map { String(cString: $0) } ?? "", capsLock: capsLock) }
             guard let route = HIDReportRoute(rawValue: rawRoute) else { maccer_hid_abort(); return }
             let reports = p.router.process(route: route, device: device, usage: usage, value: value, context: app)
-            if p.router.failed { maccer_hid_abort(); return }
-            for output in reports {
-                let ok: Bool
-                switch output {
-                case .keyboard(let report):
-                    ok = report.keys.withUnsafeBufferPointer { maccer_hid_post(report.modifiers, $0.baseAddress, $0.count) }
-                case .auxiliary(.consumer(let keys)):
-                    ok = keys.withUnsafeBufferPointer { maccer_hid_post_aux(HIDReportRoute.consumer.rawValue, $0.baseAddress, $0.count) }
-                case .auxiliary(.system(let keys)):
-                    ok = keys.withUnsafeBufferPointer { maccer_hid_post_aux(HIDReportRoute.system.rawValue, $0.baseAddress, $0.count) }
-                case .auxiliary(.pointer(let report)):
-                    ok = maccer_hid_post_pointer(report.buttons, report.x, report.y, report.wheel, report.pan)
-                }
-                if !ok { return }
-            }
-        }
+            p.emit(reports)
+        }, { context, bundle, path, capsLock in
+            guard let context else { maccer_hid_abort(); return }
+            let p = Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue()
+            let app = bundle.map { HIDApplicationContext(bundle: String(cString: $0), path: path.map { String(cString: $0) } ?? "", capsLock: capsLock) }
+            let reports = p.router.advance(context: app)
+            p.emit(reports)
+        })
     }
     withExtendedLifetime(pilot) {}
     exit(result)

@@ -42,9 +42,13 @@ public enum HIDKeyboardUsage {
 public struct HIDKeyboardReport: Equatable {
     public var modifiers: UInt8
     public var keys: [UInt16]
-    public init(modifiers: UInt8 = 0, keys: [UInt16] = []) {
+    /// Apple top-case Fn output is a separate driver report, not a ninth
+    /// standard USB modifier bit. It does not authorize vendor input capture.
+    public var fn: Bool
+    public init(modifiers: UInt8 = 0, keys: [UInt16] = [], fn: Bool = false) {
         self.modifiers = modifiers
         self.keys = Array(Set(keys)).sorted()
+        self.fn = fn
     }
 }
 
@@ -75,6 +79,8 @@ public struct HIDKeyboardEngine {
         let full: CompiledRule
         let appOnly: CompiledRule
         let supportedConditions: Bool
+        let focusConditions: Bool
+        let deferredShape: Bool
         init(_ rule: RemapRule) {
             full = CompiledRule(rule)
             var scoped = rule
@@ -82,6 +88,9 @@ public struct HIDKeyboardEngine {
             appOnly = CompiledRule(scoped)
             supportedConditions = rule.conditions.allSatisfy { Self.isAppCondition($0) ||
                 (($0.type == "variable_if" || $0.type == "variable_unless") && Self.localVariable($0.name)) }
+            focusConditions = rule.conditions.contains(where: HIDUserActionPolicy.isFocusCondition) &&
+                rule.conditions.allSatisfy { Self.isAppCondition($0) || HIDUserActionPolicy.isFocusCondition($0) || HIDUserActionPolicy.isLocalVariable($0) }
+            deferredShape = HIDKeyboardEngine.deferredModifierShape(rule)
         }
         private static func isAppCondition(_ condition: Condition) -> Bool {
             condition.type == "frontmost_application_if" || condition.type == "frontmost_application_unless"
@@ -93,8 +102,22 @@ public struct HIDKeyboardEngine {
     private enum Plan {
         case hold(Held)
         case sequence([Action], consumed: UInt64)
+        case userAction(UUID, HIDApplicationContext)
     }
+    private struct DeferredModifier {
+        let device: UInt64
+        let usage: UInt16
+        let bit: UInt8
+        let rule: RemapRule
+        let context: HIDApplicationContext
+        let started: TimeInterval
+        var cancelled = false
+    }
+    private var deferred: DeferredModifier?
     private let rules: [UInt16: [Candidate]]
+    private let userActionIDs: Set<UUID>
+    private let focusResolver: ((HIDUserActionRequest) -> String?)?
+    private var userActions: [HIDUserActionRequest] = []
     private var deviceModifiers: [UInt64: UInt8] = [:]
     private var physicalModifiers: UInt8 { deviceModifiers.values.reduce(0, |) }
     private var variables: [String: String] = [:]
@@ -105,32 +128,104 @@ public struct HIDKeyboardEngine {
     public var physicalModifierBits: UInt8 { physicalModifiers }
     public private(set) var capacityExceeded = false
 
-    public init(rules: [RemapRule]) {
+    public init(rules: [RemapRule], allowUserActions: Bool = false,
+                focusResolver: ((HIDUserActionRequest) -> String?)? = nil) {
         // Preserve original priority even when a higher rule is unsupported.
         self.rules = Dictionary(grouping: rules.filter { $0.enabled && $0.input.kind == "key" }.map(Candidate.init)) { $0.full.rule.input.code }
+        userActionIDs = allowUserActions ? Set(Dictionary(grouping: rules, by: \.id).compactMap { id, group in
+            group.count == 1 && HIDUserActionPolicy.supports(group[0]) ? id : nil
+        }) : []
+        self.focusResolver = focusResolver
+    }
+
+    public mutating func takeUserActions() -> [HIDUserActionRequest] {
+        defer { userActions.removeAll(keepingCapacity: true) }
+        return userActions
     }
 
     /// Classify hardware support without inspecting input or executing actions.
     /// This is a structural check, not proof that a physical driver works.
-    public static func supports(_ rule: RemapRule) -> Bool {
+    public static func supports(_ rule: RemapRule, allowUserActions: Bool = false, allowFocus: Bool = false) -> Bool {
+        if allowUserActions && HIDUserActionPolicy.supports(rule) { return true }
+        if KeyCodes.isModifier(rule.input.code) { return deferredModifierShape(rule) && Candidate(rule).supportedConditions }
         guard rule.input.kind == "key", !KeyCodes.isModifier(rule.input.code),
               HIDKeyboardUsage.usage(rule.input.code) != nil,
               rule.input.modifiers & (Modifiers.fn | Modifiers.caps) == 0,
-              rule.alone.isEmpty, !rule.actions.isEmpty,
-              Candidate(rule).supportedConditions else { return false }
+              rule.alone.isEmpty, !rule.actions.isEmpty else { return false }
+        let candidate = Candidate(rule)
+        guard candidate.supportedConditions || (allowFocus && candidate.focusConditions) else { return false }
         return rule.actions.allSatisfy(supportsAction)
+    }
+
+    /// A lazy identity modifier is representable without inventing a new
+    /// modifier mapping. More general modifier transforms remain unsupported.
+    private static func deferredModifierShape(_ rule: RemapRule) -> Bool {
+        guard rule.input.kind == "key", let usage = HIDKeyboardUsage.usage(rule.input.code),
+              HIDKeyboardUsage.modifierBit(usage) != nil,
+              rule.input.modifiers == 0, (rule.input.sides ?? 0) == 0, rule.optional == 0,
+              rule.actions.count == 1, let action = rule.actions.first,
+              action.kind == "stroke", action.lazy == true, action.repeats,
+              let stroke = action.stroke, stroke.kind == "key", stroke.code == rule.input.code,
+              stroke.modifiers == 0, (stroke.sides ?? 0) == 0,
+              !rule.alone.isEmpty, rule.alone.count <= 32,
+              rule.aloneTimeout.isFinite, rule.aloneTimeout > 0 else { return false }
+        return rule.alone.allSatisfy { $0.kind == "stroke" && !$0.repeats && supportsAction($0) }
+    }
+
+    private func deferredRule(usage: UInt16, context: HIDApplicationContext?) -> RemapRule? {
+        guard enabled, let context, !InputSafety.excludedApplication(context.bundle),
+              physicalModifiers == 0, held.isEmpty, report.keys.isEmpty,
+              let code = HIDKeyboardUsage.macCode(usage), let candidates = rules[code] else { return nil }
+        let input = Stroke(code: code, modifiers: context.capsLock ? Modifiers.caps : 0)
+        for candidate in candidates where candidate.full.rule.matches(input) {
+            let rule = candidate.full.rule
+            if context.path.isEmpty && rule.conditions.contains(where: { !$0.paths.isEmpty }) { return nil }
+            guard candidate.appOnly.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) else { continue }
+            guard candidate.supportedConditions else { return nil }
+            guard candidate.full.matches(input, bundle: context.bundle, path: context.path,
+                                         variable: { variables[$0] ?? "0" }) else { continue }
+            return candidate.deferredShape ? rule : nil
+        }
+        return nil
+    }
+
+    private func sameContext(_ a: HIDApplicationContext, _ b: HIDApplicationContext?) -> Bool {
+        a.bundle == b?.bundle && a.path == b?.path && a.capsLock == b?.capsLock
+    }
+
+    /// Cancel a tap on time/context changes without generating an unrelated
+    /// shortcut. A lazy hold is replayed only when needed for physical input.
+    public mutating func advance(context: HIDApplicationContext?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDKeyboardReport] {
+        guard let pending = deferred else { return [] }
+        if !sameContext(pending.context, context) || !enabled { return interruptDeferredModifier() }
+        if !now.isFinite || now < pending.started || now - pending.started > pending.rule.aloneTimeout {
+            deferred?.cancelled = true
+        }
+        return []
+    }
+
+    public mutating func interruptDeferredModifier() -> [HIDKeyboardReport] {
+        guard let pending = deferred else { return [] }
+        deferred = nil
+        deviceModifiers[pending.device, default: 0] |= pending.bit
+        var result: [HIDKeyboardReport] = []
+        endConflictingMappedHolds(target: modifierState(report))
+        transition(to: desiredReport(), into: &result)
+        return result
     }
 
     private static func supportsAction(_ action: Action) -> Bool {
         if action.kind == "variable" { return Candidate.localVariable(action.name) }
         guard action.kind == "stroke", action.lazy != true,
               let s = action.stroke, s.kind == "key", !KeyCodes.isModifier(s.code),
-              HIDKeyboardUsage.usage(s.code) != nil, s.modifiers & (Modifiers.fn | Modifiers.caps) == 0 else { return false }
+              HIDKeyboardUsage.usage(s.code) != nil, s.modifiers & Modifiers.caps == 0 else { return false }
         return true
     }
 
     @discardableResult
     public mutating func reset() -> HIDKeyboardReport {
+        deferred = nil
+        userActions.removeAll(keepingCapacity: true)
         deviceModifiers.removeAll(keepingCapacity: true)
         variables.removeAll(keepingCapacity: true)
         capacityExceeded = false
@@ -143,12 +238,13 @@ public struct HIDKeyboardEngine {
         .hold(Held(device: device, input: usage, output: usage, consumed: 0, target: 0, mapped: false))
     }
 
-    private func mapping(_ usage: UInt16, device: UInt64, context: HIDApplicationContext?) -> Plan {
+    private func mapping(_ usage: UInt16, device: UInt64, context: HIDApplicationContext?, now: TimeInterval) -> Plan {
         guard enabled, let context, !InputSafety.excludedApplication(context.bundle),
               let code = HIDKeyboardUsage.macCode(usage), !KeyCodes.isModifier(code),
               let candidates = rules[code] else { return passthrough(usage, device: device) }
         let flags = HIDKeyboardUsage.flags(physicalModifiers) | (context.capsLock ? Modifiers.caps : 0)
         let input = Stroke(code: code, modifiers: flags & Modifiers.all, sides: flags & Modifiers.sideMask)
+        var focusRole: String?
         for candidate in candidates where candidate.full.rule.matches(input) {
             let rule = candidate.full.rule
             if context.path.isEmpty && rule.conditions.contains(where: { !$0.paths.isEmpty }) {
@@ -157,9 +253,18 @@ public struct HIDKeyboardEngine {
             guard candidate.appOnly.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) else { continue }
             // An unsupported focus/system condition may shadow later rules.
             // Never guess it true or run a root-side shell/application action.
-            guard candidate.supportedConditions else { return passthrough(usage, device: device) }
+            if !candidate.supportedConditions {
+                guard candidate.focusConditions, let focusResolver else { return passthrough(usage, device: device) }
+                if focusRole == nil {
+                    focusRole = focusResolver(HIDUserActionRequest(ruleID: rule.id, context: context, issuedAt: now, purpose: .focus))
+                }
+                // A query failure is not evidence of non-text focus. It may
+                // shadow lower-priority rules and must pass physical input.
+                guard let role = focusRole, HIDUserActionPolicy.validFocusRole(role) else { return passthrough(usage, device: device) }
+            }
             guard candidate.full.matches(input, bundle: context.bundle, path: context.path,
-                                         variable: { variables[$0] ?? "0" }) else { continue }
+                                         variable: { $0 == HIDUserActionPolicy.focusVariable ? (focusRole ?? "0") : (variables[$0] ?? "0") }) else { continue }
+            if userActionIDs.contains(rule.id) { return .userAction(rule.id, context) }
             guard rule.input.modifiers & (Modifiers.fn | Modifiers.caps) == 0,
                   rule.alone.isEmpty, !rule.actions.isEmpty,
                   rule.actions.allSatisfy(Self.supportsAction) else { return passthrough(usage, device: device) }
@@ -174,11 +279,20 @@ public struct HIDKeyboardEngine {
         return passthrough(usage, device: device)
     }
 
-    private func modifiers(for key: Held?) -> UInt8 {
-        guard let key, key.mapped else { return physicalModifiers }
+    private struct ModifierState: Equatable {
+        var bits: UInt8
+        var fn = false
+    }
+
+    private func modifierState(_ report: HIDKeyboardReport) -> ModifierState {
+        ModifierState(bits: report.modifiers, fn: report.fn)
+    }
+
+    private func modifiers(for key: Held?) -> ModifierState {
+        guard let key, key.mapped else { return ModifierState(bits: physicalModifiers) }
         let current = HIDKeyboardUsage.flags(physicalModifiers)
-        guard current & key.consumed == key.consumed else { return physicalModifiers }
-        return modifierBits(consuming: key.consumed, adding: key.target)
+        guard current & key.consumed == key.consumed else { return ModifierState(bits: physicalModifiers) }
+        return ModifierState(bits: modifierBits(consuming: key.consumed, adding: key.target), fn: key.target & Modifiers.fn != 0)
     }
 
     private func modifierBits(consuming: UInt64, adding: UInt64) -> UInt8 {
@@ -189,14 +303,15 @@ public struct HIDKeyboardEngine {
 
     private func desiredReport() -> HIDKeyboardReport {
         // A swallowed, completed one-shot does not own the global modifiers.
-        HIDKeyboardReport(modifiers: modifiers(for: held.last(where: { $0.output != nil })), keys: held.compactMap(\.output))
+        let state = modifiers(for: held.last(where: { $0.output != nil }))
+        return HIDKeyboardReport(modifiers: state.bits, keys: held.compactMap(\.output), fn: state.fn)
     }
 
     /// One keyboard report has exactly one modifier bitset. End an old
     /// synthetic hold before changing that bitset incompatibly. Keep the
     /// physical ownership entry until its real release, so duplicate downs
     /// cannot restart the old shortcut.
-    private mutating func endConflictingMappedHolds(target: UInt8) {
+    private mutating func endConflictingMappedHolds(target: ModifierState) {
         let flags = HIDKeyboardUsage.flags(physicalModifiers)
         for i in held.indices where held[i].mapped && held[i].output != nil {
             if flags & held[i].consumed != held[i].consumed || modifiers(for: held[i]) != target {
@@ -208,7 +323,7 @@ public struct HIDKeyboardEngine {
     private mutating func appendHold(_ requested: Held, into result: inout [HIDKeyboardReport]) {
         var key = requested
         let target = modifiers(for: key)
-        if key.mapped && target != report.modifiers &&
+        if key.mapped && target != modifierState(report) &&
             held.contains(where: { !$0.mapped && $0.output != nil }) {
             // A remap must not change the modifiers of another physical key
             // that is still held. Pass the new key through instead.
@@ -227,13 +342,13 @@ public struct HIDKeyboardEngine {
     private mutating func transition(to next: HIDKeyboardReport, into result: inout [HIDKeyboardReport]) {
         guard report != next else { return }
         let retained = report.keys.filter { next.keys.contains($0) }
-        if retained != report.keys && report.modifiers != next.modifiers {
-            let released = HIDKeyboardReport(modifiers: report.modifiers, keys: retained)
+        if retained != report.keys && modifierState(report) != modifierState(next) {
+            let released = HIDKeyboardReport(modifiers: report.modifiers, keys: retained, fn: report.fn)
             result.append(released)
             report = released
         }
-        if report.modifiers != next.modifiers && report.keys != next.keys {
-            let flags = HIDKeyboardReport(modifiers: next.modifiers, keys: report.keys)
+        if modifierState(report) != modifierState(next) && report.keys != next.keys {
+            let flags = HIDKeyboardReport(modifiers: next.modifiers, keys: report.keys, fn: next.fn)
             result.append(flags)
             report = flags
         }
@@ -264,8 +379,9 @@ public struct HIDKeyboardEngine {
             } else if let s = action.stroke,
                       let usage = HIDKeyboardUsage.macCode(inputUsage) == s.code ? inputUsage : HIDKeyboardUsage.usage(s.code) {
                 let bits = modifierBits(consuming: consuming, adding: s.modifiers | (s.sides ?? 0))
-                transition(to: HIDKeyboardReport(modifiers: bits, keys: baseline.keys + [usage]), into: &result)
-                transition(to: HIDKeyboardReport(modifiers: bits, keys: baseline.keys), into: &result)
+                let fn = s.modifiers & Modifiers.fn != 0
+                transition(to: HIDKeyboardReport(modifiers: bits, keys: baseline.keys + [usage], fn: fn), into: &result)
+                transition(to: HIDKeyboardReport(modifiers: bits, keys: baseline.keys, fn: fn), into: &result)
             }
         }
         transition(to: baseline, into: &result)
@@ -281,13 +397,17 @@ public struct HIDKeyboardEngine {
     }
 
     public mutating func removeDevice(_ device: UInt64) -> [HIDKeyboardReport] {
+        // A disconnect is never a tap, including when another keyboard goes
+        // away while a modifier is pending.
+        var result: [HIDKeyboardReport] = []
+        if deferred?.device == device { deferred = nil }
+        else { result += interruptDeferredModifier() }
         deviceModifiers.removeValue(forKey: device)
         held.removeAll { $0.device == device }
         // A disconnected keyboard may have started a stateful action.
         // Do not carry its variables into a later, unrelated gesture.
         variables.removeAll(keepingCapacity: true)
-        endConflictingMappedHolds(target: report.modifiers)
-        var result: [HIDKeyboardReport] = []
+        endConflictingMappedHolds(target: modifierState(report))
         transition(to: desiredReport(), into: &result)
         return result
     }
@@ -295,24 +415,50 @@ public struct HIDKeyboardEngine {
     /// Input is a keyboard-page usage and physical up/down state. Identical
     /// usages from different devices have separate ownership. Ordinary held
     /// chords still rely on the OS for autorepeat; one-shot sequences do not.
-    public mutating func process(usage: UInt16, down: Bool, context: HIDApplicationContext?, device: UInt64 = 0) -> [HIDKeyboardReport] {
+    public mutating func process(usage: UInt16, down: Bool, context: HIDApplicationContext?, device: UInt64 = 0,
+                                 now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDKeyboardReport] {
         guard usage >= 4 else { return [] }
-        var result: [HIDKeyboardReport] = []
+        var result = advance(context: context, now: now)
+        if let pending = deferred {
+            if pending.device == device && pending.usage == usage {
+                if down { return result } // duplicate report, not a new tap
+                if !pending.cancelled && enabled && canExecute(pending.rule.alone, inputUsage: usage) {
+                    deferred = nil
+                    execute(pending.rule.alone, consuming: 0, inputUsage: usage, into: &result)
+                    return result
+                }
+            }
+            result += interruptDeferredModifier()
+        }
         if let bit = HIDKeyboardUsage.modifierBit(usage) {
             var bits = deviceModifiers[device, default: 0]
+            guard (bits & bit != 0) != down else { return result }
+            if down, now.isFinite, let context, let rule = deferredRule(usage: usage, context: context) {
+                deferred = DeferredModifier(device: device, usage: usage, bit: bit, rule: rule, context: context, started: now)
+                return result
+            }
             if down { bits |= bit } else { bits &= ~bit }
             if bits == 0 { deviceModifiers.removeValue(forKey: device) }
             else { deviceModifiers[device] = bits }
-            endConflictingMappedHolds(target: report.modifiers)
+            endConflictingMappedHolds(target: modifierState(report))
         } else if down {
             guard !held.contains(where: { $0.device == device && $0.input == usage }) else { return [] }
             guard held.count < 32 else { capacityExceeded = true; return [] }
-            switch mapping(usage, device: device, context: context) {
+            switch mapping(usage, device: device, context: context, now: now) {
             case .hold(let key):
                 appendHold(key, into: &result)
             case .sequence(let actions, let consumed):
                 if canExecute(actions, inputUsage: usage) {
                     execute(actions, consuming: consumed, inputUsage: usage, into: &result)
+                    held.append(Held(device: device, input: usage, output: nil, consumed: 0, target: 0, mapped: false))
+                } else {
+                    appendHold(Held(device: device, input: usage, output: usage, consumed: 0, target: 0, mapped: false), into: &result)
+                }
+            case .userAction(let id, let app):
+                // Never change application or launch a command in the middle
+                // of a held physical/synthetic key. Keep the ordinary input.
+                if report.keys.isEmpty, now.isFinite, userActions.isEmpty {
+                    userActions.append(HIDUserActionRequest(ruleID: id, context: app, issuedAt: now))
                     held.append(Held(device: device, input: usage, output: nil, consumed: 0, target: 0, mapped: false))
                 } else {
                     appendHold(Held(device: device, input: usage, output: usage, consumed: 0, target: 0, mapped: false), into: &result)

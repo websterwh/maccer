@@ -192,4 +192,37 @@ final class HIDKeyboardEngineTests: XCTestCase {
         XCTAssertEqual(e.removeDevice(1), [.init(modifiers: 8), .init()])
         XCTAssertTrue(e.process(usage: 4, down: false, context: browser, device: 2).isEmpty)
     }
+
+    func testVirtualFnHoldAndModifierReleaseOrder() {
+        let r = RemapRule(title: "Tile", input: Stroke(code: 123, modifiers: Modifiers.command),
+                          actions: [Action(stroke: Stroke(code: 123, modifiers: Modifiers.fn | Modifiers.control))])
+        XCTAssertTrue(HIDKeyboardEngine.supports(r))
+        var e = HIDKeyboardEngine(rules: [r])
+        XCTAssertEqual(e.process(usage: 227, down: true, context: browser), [.init(modifiers: 8)])
+        XCTAssertEqual(e.process(usage: 80, down: true, context: browser),
+                       [.init(modifiers: 1, fn: true), .init(modifiers: 1, keys: [80], fn: true)])
+        XCTAssertEqual(e.process(usage: 227, down: false, context: browser), [.init(modifiers: 1, fn: true), .init()])
+        XCTAssertEqual(e.process(usage: 80, down: false, context: browser), [])
+        XCTAssertEqual(e.currentReport, .init())
+    }
+
+    func testFnOneShotAndDeviceRemoval() {
+        var r = RemapRule(title: "Desktop", input: Stroke(code: 2, modifiers: Modifiers.command),
+                          actions: [Action(stroke: Stroke(code: 103, modifiers: Modifiers.fn), repeats: false)])
+        var e = HIDKeyboardEngine(rules: [r])
+        _ = e.process(usage: 227, down: true, context: browser, device: 1)
+        XCTAssertEqual(e.process(usage: 7, down: true, context: browser, device: 2),
+                       [.init(fn: true), .init(keys: [68], fn: true), .init(fn: true), .init(modifiers: 8)])
+        XCTAssertEqual(e.removeDevice(1), [.init()])
+        XCTAssertEqual(e.removeDevice(2), [])
+        r.actions[0].repeats = true
+        e = HIDKeyboardEngine(rules: [r])
+        _ = e.process(usage: 227, down: true, context: browser, device: 1)
+        _ = e.process(usage: 7, down: true, context: browser, device: 2)
+        XCTAssertEqual(e.removeDevice(2), [.init(fn: true), .init(modifiers: 8)])
+        XCTAssertEqual(e.removeDevice(1), [.init()])
+        // Unknown physical vendor Fn input must not be treated as a standard modifier.
+        r.input.modifiers = Modifiers.fn
+        XCTAssertFalse(HIDKeyboardEngine.supports(r))
+    }
 }

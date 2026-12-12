@@ -3,6 +3,7 @@ import Foundation
 public enum HIDOutputReport: Equatable {
     case keyboard(HIDKeyboardReport)
     case auxiliary(HIDAuxiliaryReport)
+    case userAction(HIDUserActionRequest)
 }
 
 /// Owns the virtual keyboard and pointing report stream together. Pointer
@@ -23,16 +24,29 @@ public struct HIDInputRouter {
     }
     private var keyboard: HIDKeyboardEngine
     private var auxiliary = HIDAuxiliaryEngine()
-    private let pointerRules: [UInt16: [CompiledRule]]
+    private struct PointerCandidate {
+        let full: CompiledRule
+        let appOnly: CompiledRule
+        let supported: Bool
+        init(_ rule: RemapRule) {
+            full = CompiledRule(rule)
+            var scoped = rule
+            scoped.conditions = rule.conditions.filter { $0.type == "frontmost_application_if" || $0.type == "frontmost_application_unless" }
+            appOnly = CompiledRule(scoped)
+            supported = HIDInputRouter.supportsPointer(rule)
+        }
+    }
+    private let pointerRules: [UInt16: [PointerCandidate]]
     private var gesture: Gesture?
     private var endedGestures: Set<Button> = []
     private var invalidInput = false
     public var failed: Bool { invalidInput || keyboard.capacityExceeded || auxiliary.failed }
 
-    public init(rules: [RemapRule]) {
-        keyboard = HIDKeyboardEngine(rules: rules)
-        pointerRules = Dictionary(grouping: rules.filter { $0.enabled && $0.input.kind == "mouse" }.map(CompiledRule.init)) {
-            $0.rule.input.code
+    public init(rules: [RemapRule], allowUserActions: Bool = false,
+                focusResolver: ((HIDUserActionRequest) -> String?)? = nil) {
+        keyboard = HIDKeyboardEngine(rules: rules, allowUserActions: allowUserActions, focusResolver: focusResolver)
+        pointerRules = Dictionary(grouping: rules.filter { $0.enabled && $0.input.kind == "mouse" }.map(PointerCandidate.init)) {
+            $0.full.rule.input.code
         }
     }
 
@@ -53,19 +67,17 @@ public struct HIDInputRouter {
               let candidates = pointerRules[usage - 1] else { return nil }
         let flags = HIDKeyboardUsage.flags(keyboard.physicalModifierBits) | (context.capsLock ? Modifiers.caps : 0)
         let input = Stroke(kind: "mouse", code: usage - 1, modifiers: flags & Modifiers.all, sides: flags & Modifiers.sideMask)
-        for candidate in candidates where candidate.rule.matches(input) {
-            let r = candidate.rule
+        for candidate in candidates where candidate.full.rule.matches(input) {
+            let r = candidate.full.rule
             if context.path.isEmpty && r.conditions.contains(where: { !$0.paths.isEmpty }) { return nil }
             // Preserve the priority of an unsupported but potentially
             // matching rule. App-only checks may eliminate it, but unknown
             // focus/variable conditions must not expose lower-priority rules.
-            if !Self.supportsPointer(r) {
-                var scoped = r
-                scoped.conditions = r.conditions.filter { $0.type == "frontmost_application_if" || $0.type == "frontmost_application_unless" }
-                if CompiledRule(scoped).matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) { return nil }
+            if !candidate.supported {
+                if candidate.appOnly.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) { return nil }
                 continue
             }
-            if candidate.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) { return r }
+            if candidate.full.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) { return r }
         }
         return nil
     }
@@ -81,8 +93,18 @@ public struct HIDInputRouter {
         return reports
     }
 
+    public mutating func advance(context: HIDApplicationContext?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDOutputReport] {
+        guard !failed else { return [] }
+        var result: [HIDOutputReport] = []
+        if let g = gesture, (g.bundle != context?.bundle || g.path != context?.path) {
+            result += finishGesture(interrupted: true)
+        }
+        result += keyboard.advance(context: context, now: now).map(HIDOutputReport.keyboard)
+        return result
+    }
+
     public mutating func process(route: HIDReportRoute, device: UInt64, usage: UInt16,
-                                 value: Int64, context: HIDApplicationContext?) -> [HIDOutputReport] {
+                                 value: Int64, context: HIDApplicationContext?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDOutputReport] {
         guard !failed else { return [] }
         if route == .keyboard {
             guard (4...255).contains(usage), value == 0 || value == 1 else {
@@ -95,7 +117,8 @@ public struct HIDInputRouter {
             // with a synthetic keyboard chord. Plain physical keys pass.
             let wasEnabled = keyboard.enabled
             if auxiliary.buttonMask != 0 { keyboard.enabled = false }
-            result += keyboard.process(usage: usage, down: value == 1, context: context, device: device).map(HIDOutputReport.keyboard)
+            result += keyboard.process(usage: usage, down: value == 1, context: context, device: device, now: now).map(HIDOutputReport.keyboard)
+            result += keyboard.takeUserActions().map(HIDOutputReport.userAction)
             keyboard.enabled = wasEnabled
             return result
         }
@@ -108,12 +131,13 @@ public struct HIDInputRouter {
             if gesture?.input == input {
                 return value == 0 ? finishGesture(interrupted: false) : []
             }
-            var result: [HIDOutputReport] = []
+            var result = advance(context: context, now: now)
             if gesture != nil {
                 // Another physical button may collide with the mapped output.
                 // End the mapped gesture before forwarding the new button.
-                result = finishGesture(interrupted: true)
+                result += finishGesture(interrupted: true)
             }
+            result += keyboard.interruptDeferredModifier().map(HIDOutputReport.keyboard)
             let hadKey = !keyboard.currentReport.keys.isEmpty
             if value == 1 {
                 result += keyboard.endMappedHolds().map(HIDOutputReport.keyboard)
@@ -137,9 +161,9 @@ public struct HIDInputRouter {
         }
         // Relative pointer movement must retain the current button mask.
         // Other auxiliary controls end mapped gestures before forwarding.
-        var result: [HIDOutputReport] = []
-        if let g = gesture, (g.bundle != context?.bundle || g.path != context?.path) {
-            result = finishGesture(interrupted: true)
+        var result = advance(context: context, now: now)
+        if value != 0 && (route == .consumer || route == .system || route == .wheel || route == .pan) {
+            result += keyboard.interruptDeferredModifier().map(HIDOutputReport.keyboard)
         }
         if route == .consumer || route == .system {
             result += finishGesture(interrupted: true)
