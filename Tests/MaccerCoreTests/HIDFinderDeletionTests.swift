@@ -36,7 +36,7 @@ final class HIDFinderDeletionTests: XCTestCase {
         let request = HIDUserActionRequest(ruleID: r.id, context: context, issuedAt: 1, input: Stroke(code: 117, modifiers: Modifiers.shift, sides: 2), deviceID: 1, purpose: .finderDeletion)
         XCTAssertTrue(policy.authorizeFinderDeletion(request, current: context, focusRole: "AXOutline", now: 1.01))
         XCTAssertNil(policy.authorize(request, current: context, now: 1.01))
-        for role in ["0", "", "AXUnknown", "AXTextField", "AXTextEditable"] {
+        for role in ["0", "", "AXUnknown", "AXTextField", "AXTextEditable", "AXSecureTextField", "AXComboBox", "AXSearchField", "AX", "AXOutline\n"] {
             XCTAssertFalse(policy.authorizeFinderDeletion(request, current: context, focusRole: role, now: 1.01))
         }
         XCTAssertFalse(policy.authorizeFinderDeletion(request, current: context, focusRole: nil, now: 1.01))

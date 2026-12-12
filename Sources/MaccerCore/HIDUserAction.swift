@@ -161,13 +161,21 @@ public struct HIDUserActionPolicy {
                                         focusRole: String?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard request.purpose == .finderDeletion, valid(request, current: current, now: now),
               let current, current.bundle == "com.apple.finder",
-              let focusRole, Self.validFocusRole(focusRole), !focusRole.hasPrefix("AXText"),
+              let focusRole, Self.nonTextFocusRole(focusRole),
               finderDeletionRules[request.ruleID] != nil else { return false }
         return firstMatch(request, current: current, focusRole: focusRole) == request.ruleID
     }
 
     public static func validFocusRole(_ role: String) -> Bool {
-        role.hasPrefix("AX") && role != "AXUnknown" && role.utf8.count <= 255
+        role.hasPrefix("AX") && (3...255).contains(role.utf8.count) &&
+            role != "AXUnknown" && role != "AXSecureTextField" &&
+            role.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) ||
+                (48...57).contains($0) || $0 == 95 }
+    }
+
+    public static func nonTextFocusRole(_ role: String) -> Bool {
+        validFocusRole(role) && !role.hasPrefix("AXText") &&
+            role != "AXComboBox" && role != "AXSearchField"
     }
 }
 

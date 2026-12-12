@@ -248,17 +248,17 @@ enum FocusedElementRole {
         var role: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
               let name = role as? String, HIDUserActionPolicy.validFocusRole(name) else { return nil }
-        // Protected fields can expose AXSecureTextField as the role rather
-        // than AXTextField with a secure subrole. The existing rule matcher
-        // treats AXText* as editable, so normalize both representations.
-        var editable = name == "AXComboBox" || name == "AXSearchField" || name == "AXSecureTextField" || name.hasPrefix("AXText")
-        if !editable {
+        // Check the subrole even for AXTextField. A secure field must not
+        // return an ordinary editable role to a variable-based rule.
+        var editable = !HIDUserActionPolicy.nonTextFocusRole(name)
+        do {
             guard prepare(element) else { return nil }
             var subrole: CFTypeRef?
             let subroleResult = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
             if subroleResult == .success {
                 guard let subrole = subrole as? String else { return nil }
-                editable = subrole == "AXSecureTextField" || subrole.hasPrefix("AXText")
+                guard subrole != "AXSecureTextField" else { return nil }
+                editable = editable || subrole.hasPrefix("AXText") || subrole == "AXSearchField"
             } else if subroleResult != .attributeUnsupported && subroleResult != .noValue {
                 return nil
             }

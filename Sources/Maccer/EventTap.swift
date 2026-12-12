@@ -56,19 +56,23 @@ final class EventTap {
     private var authorizedThisCallback = false
     private var callbackActive = false
     private var held: [Stroke: Held] = [:]
-    private var taps: [UInt16: (rule: RemapRule, start: TimeInterval, pending: CGEvent?, pid: pid_t)] = [:]
+    private var taps: [UInt16: (rule: RemapRule, start: TimeInterval, pending: CGEvent?, pid: pid_t, epoch: UInt64)] = [:]
     private let marker = Int64(0x4D4143434552)
     private let syntheticSource = CGEventSource(stateID: .privateState)
     // Enable with MACCER_TAP_PROFILE=1 for aggregate, event-free timing in the
     // unified log. No per-key, application, rule, or focused-element data is kept.
     // Measurements are collected on the callback thread and logged by a timer.
     private var initialTimingWindow = true
-    private let timingEnabled = ProcessInfo.processInfo.environment["MACCER_TAP_PROFILE"] == "1"
+    private let profileUntil = ProcessInfo.processInfo.environment["MACCER_TAP_PROFILE"] == "1"
+        ? ProcessInfo.processInfo.systemUptime + 120 : 0
+    private var unseenWorkloads: Set<TimingPhase> = [.typing, .modifier, .pointer, .delivery, .actions]
+    private var timingWindow: UInt64 = 0
     private var timingTimer: Timer?
     private var activeProfileCallbacks = 0
     private enum TimingPhase: String, CaseIterable {
+        case typing, modifier, pointer, shortcut
         case callback, incomingEventAge, secureInput, authorization, accessibilityTrust, listenPermission, postPermission
-        case foreground, matching, focus, delivery, posting, actions
+        case console, foreground, matching, focus, delivery, posting, actions
     }
     private struct PermissionProbe {
         let authorized: Bool
@@ -84,7 +88,7 @@ final class EventTap {
     @inline(__always)
     private func timed<T>(_ phase: TimingPhase, _ body: () -> T) -> T {
         // Aggregate only; log exceptional windows by default. Detailed
-        // profiling includes every window when explicitly enabled.
+        // profiling includes all windows for at most two minutes when enabled.
         let started = DispatchTime.now().uptimeNanoseconds
         let value = body()
         note(phase, since: started)
@@ -102,11 +106,16 @@ final class EventTap {
         // input callback is on the stack, even if its timer fires.
         guard activeProfileCallbacks == 0, !timing.isEmpty else { return }
         let exceptional = timing.values.contains { $0.overBudget > 0 }
-        guard timingEnabled || exceptional || initialTimingWindow else {
+        let firstWorkload = !unseenWorkloads.isDisjoint(with: timing.keys)
+        guard ProcessInfo.processInfo.systemUptime < profileUntil || exceptional ||
+                initialTimingWindow || firstWorkload else {
             timing.removeAll(keepingCapacity: true)
             return
         }
         initialTimingWindow = false
+        unseenWorkloads.subtract(timing.keys)
+        timingWindow &+= 1
+        let window = timingWindow
         let snapshot = timing
         timing.removeAll(keepingCapacity: true)
         DispatchQueue.global(qos: .utility).async {
@@ -114,12 +123,20 @@ final class EventTap {
                 guard let stats = snapshot[phase], stats.count > 0 else { return nil }
                 let mean = Double(stats.total) / Double(stats.count) / 1_000_000
                 let peak = Double(stats.peak) / 1_000_000
-                let p95 = Double(stats.percentileUpperBound(0.95) ?? 0) / 1_000_000
-                let p99 = Double(stats.percentileUpperBound(0.99) ?? 0) / 1_000_000
-                return String(format: "%@ n=%llu avg=%.3fms p95<=%.3fms p99<=%.3fms max=%.3fms over80ms=%llu",
-                              phase.rawValue, stats.count, mean, p95, p99, peak, stats.overBudget)
-            }.joined(separator: "; ")
-            NSLog("Maccer event-tap aggregate timing (incoming age is not callback duration; phases may overlap): %@", summary)
+                func upper(_ q: Double) -> Double {
+                    (Double(stats.percentileUpperBound(q) ?? 0) / 1000).rounded(.up) / 1000
+                }
+                let p50 = upper(0.50)
+                let p95 = upper(0.95)
+                let p99 = upper(0.99)
+                return String(format: "%@ n=%llu avg=%.3fms p50<=%.3fms p95<=%.3fms p99<=%.3fms max=%.3fms over80ms=%llu",
+                              phase.rawValue, stats.count, mean, p50, p95, p99, peak, stats.overBudget)
+            }
+            // Keep each unified-log message below the truncation limit.
+            for i in stride(from: 0, to: summary.count, by: 4) {
+                let part = summary[i..<min(i + 4, summary.count)].joined(separator: "; ")
+                NSLog("Maccer event-tap aggregate timing window=%llu part=%d %@", window, i / 4, part)
+            }
         }
     }
 
@@ -130,6 +147,9 @@ final class EventTap {
 
     @discardableResult
     func start() -> Bool {
+#if MACCER_OFFLINE_FIXTURE
+        fatalError("Offline fixtures cannot install a tap")
+#else
         if isRunning { return true }
         let readiness = NativeSafetyProbe.readiness()
         guard !suspending, readiness.mayRun(enabled: enabled, external: false, interrupted: interrupted),
@@ -177,6 +197,7 @@ final class EventTap {
             RunLoop.main.add(timer, forMode: .common)
         }
         return started
+#endif
     }
 
     var canActivate: Bool {
@@ -271,6 +292,9 @@ final class EventTap {
     }
 
     private func authorizeConsumption(startedAt: TimeInterval, expectedPID: pid_t? = nil) -> Bool {
+#if MACCER_OFFLINE_FIXTURE
+        return !fixtureProtected && !interrupted && !suspending
+#else
         guard !interrupted, !suspending, port != nil else { return false }
         var foregroundMatches = true
         let authorized = (authorizedThisCallback && expectedPID == nil) || timed(.authorization) {
@@ -283,7 +307,8 @@ final class EventTap {
                     durations.append((phase, DispatchTime.now().uptimeNanoseconds - start))
                     return result
                 }
-                let allowed = check(.accessibilityTrust) { AXIsProcessTrusted() } &&
+                let allowed = check(.console) { ConsoleSession.current() } &&
+                    check(.accessibilityTrust) { AXIsProcessTrusted() } &&
                     check(.listenPermission) { CGPreflightListenEventAccess() } &&
                     check(.postPermission) { CGPreflightPostEventAccess() }
                 let matches = expectedPID.map { pid in
@@ -314,6 +339,7 @@ final class EventTap {
         // consume the new shortcut. Reuse this check only inside that callback.
         authorizedThisCallback = true
         return true
+#endif
     }
 
     private func resetState() {
@@ -392,6 +418,9 @@ final class EventTap {
     }
 
     private func foreground(for input: Stroke, startedAt: TimeInterval) -> Foreground? {
+#if MACCER_OFFLINE_FIXTURE
+        return Foreground(pid: 42, bundle: fixtureBundle, path: "/Applications/Fixture.app")
+#else
         let needsPath = matcher.needsPath(for: input)
         return timed(.foreground) {
             foregroundReader.read(deadline: startedAt + 0.030) { _ in
@@ -401,6 +430,7 @@ final class EventTap {
                                   path: needsPath ? app.bundleURL?.path ?? "" : "")
             }
         }
+#endif
     }
 
     private func match(_ input: Stroke, app: Foreground?, startedAt: TimeInterval,
@@ -454,10 +484,30 @@ final class EventTap {
     private func emit(_ event: CGEvent, proxy: CGEventTapProxy?) {
         timed(.posting) {
             event.setIntegerValueField(.eventSourceUserData, value: marker)
+#if MACCER_OFFLINE_FIXTURE
+            fixtureOutput.append(event)
+#else
             if let proxy { event.tapPostEvent(proxy) }
             else { event.post(tap: .cgSessionEventTap) }
+#endif
         }
     }
+
+#if MACCER_OFFLINE_FIXTURE
+    // Offline build has no tap, posting path, Finder access or executable actions.
+    var fixtureBundle = "org.mozilla.firefox"
+    var fixtureProtected = false
+    var fixtureOutput: [CGEvent] = []
+    var fixtureActions: [Action] = []
+    func simulate(_ event: CGEvent) -> CGEvent? {
+        fixtureOutput.removeAll()
+        fixtureActions.removeAll()
+        return process(event.type, event, proxy: nil)
+    }
+    private func downstream(_ proxy: CGEventTapProxy?) -> Bool { true }
+#else
+    private func downstream(_ proxy: CGEventTapProxy?) -> Bool { proxy != nil }
+#endif
 
     private func emitModifiers(from source: UInt64, to target: UInt64, proxy: CGEventTapProxy?) {
         for step in ModifierTransition.steps(from: source, to: target) {
@@ -491,7 +541,7 @@ final class EventTap {
         guard output.kind == "key", phase != .drag else { return replacement }
         let target = ModifierTransition.normalized(output.modifiers | (output.sides ?? 0) | (originalFlags & ~(Modifiers.all | Modifiers.sideMask)), preferring: originalFlags)
         replacement.flags = CGEventFlags(rawValue: KeyboardEventFlags.encoded(target, keyCode: output.code))
-        guard proxy != nil, !ModifierTransition.steps(from: originalFlags, to: target).isEmpty else { return replacement }
+        guard downstream(proxy), !ModifierTransition.steps(from: originalFlags, to: target).isEmpty else { return replacement }
         emitModifiers(from: originalFlags, to: target, proxy: proxy)
         emit(replacement, proxy: proxy)
         emitModifiers(from: target, to: originalFlags, proxy: proxy)
@@ -505,7 +555,7 @@ final class EventTap {
             func current() -> Bool {
                 epoch.isCurrent(ticket) && ProcessInfo.processInfo.systemUptime < deadline
             }
-            guard current(), !IsSecureEventInputEnabled(), current(),
+            guard current(), ConsoleSession.current(), current(), !IsSecureEventInputEnabled(), current(),
                   AXIsProcessTrusted(), current(), CGPreflightListenEventAccess(), current(),
                   CGPreflightPostEventAccess(), current(),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == app.pid,
@@ -535,7 +585,11 @@ final class EventTap {
             } else if action.kind == "variable" {
                 variables[action.name] = action.value
             } else if let authorization {
+#if MACCER_OFFLINE_FIXTURE
+                fixtureActions.append(action)
+#else
                 UserSessionActionExecutor.execute(action, valid: authorization)
+#endif
             }
         }
     }
@@ -570,19 +624,19 @@ final class EventTap {
                !rule.alone.isEmpty {
                 guard authorizeConsumption(startedAt: startedAt, expectedPID: app.pid) else { return event }
                 let pending = rule.actions.first?.lazy == true ? event.copy() : nil
-                taps[code] = (rule, ProcessInfo.processInfo.systemUptime, pending, app.pid)
+                taps[code] = (rule, ProcessInfo.processInfo.systemUptime, pending, app.pid, actionEpoch.capture())
                 if pending != nil { return nil }
             }
         } else {
             let candidate = taps.removeValue(forKey: code)
             flushTaps(proxy)
             if let candidate {
-                let alone = enabled && !excludesRemapping(app) && app?.pid == candidate.pid &&
+                let alone = actionEpoch.isCurrent(candidate.epoch) && enabled && !excludesRemapping(app) && app?.pid == candidate.pid &&
                     ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout
                 if alone {
                     guard authorizeConsumption(startedAt: startedAt, expectedPID: candidate.pid) else { return event }
                     let authorization = app.map { actionAuthorization(app: $0, startedAt: startedAt) }
-                    if proxy != nil {
+                    if downstream(proxy) {
                         // For non-lazy taps the physical release must arrive first.
                         if candidate.pending == nil { emit(event, proxy: proxy) }
                         timed(.actions) { execute(candidate.rule.alone, extra: 0, original: event, proxy: proxy, authorization: authorization) }
@@ -627,11 +681,14 @@ final class EventTap {
         callbackActive = true
         defer { callbackActive = false }
         let callbackStart = DispatchTime.now().uptimeNanoseconds
+        var workload: TimingPhase?
         activeProfileCallbacks += 1
         authorizedThisCallback = false
         defer {
             authorizedThisCallback = false
-            note(.callback, since: callbackStart)
+            let duration = DispatchTime.now().uptimeNanoseconds - callbackStart
+            timing[.callback, default: LatencyDistribution()].record(duration)
+            if let workload { timing[workload, default: LatencyDistribution()].record(duration) }
             activeProfileCallbacks -= 1
         }
         let startedAt = ProcessInfo.processInfo.systemUptime
@@ -644,6 +701,11 @@ final class EventTap {
         }
         if interrupted || suspending { return event }
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
+        switch type {
+        case .flagsChanged: workload = .modifier
+        case .keyDown, .keyUp: workload = .typing
+        default: workload = .pointer
+        }
         // Quartz timestamps are nanoseconds since system startup. Incoming
         // age includes delivery/scheduling delay before our code runs and
         // must not be reported as our callback's execution time.
@@ -712,6 +774,7 @@ final class EventTap {
             }
         }
         if let prior = held[key] {
+            if stroke.kind == "key" { workload = .shortcut }
             guard authorizeConsumption(startedAt: startedAt) else { return event }
             if phase == .up { held.removeValue(forKey: key) }
             if phase == .down && !prior.repeats { return nil }
@@ -747,6 +810,7 @@ final class EventTap {
         if excludesRemapping(app) {
             return event
         }
+        if stroke.kind == "key" { workload = .shortcut }
         var preparedDeletion: GuardedFinderAction.Prepared?
         let matched = timed(.matching) {
             match(stroke, app: app, startedAt: startedAt, guardedFocus: { _ in

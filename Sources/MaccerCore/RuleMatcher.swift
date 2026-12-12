@@ -94,7 +94,7 @@ public struct CompiledRule {
                 if (variable(c.name) == c.value) != (c.type == "variable_if") { return false }
             case "focused_nontext":
                 let role = variable("accessibility.focused_ui_element.role_string")
-                if role == "0" || role.isEmpty || role.hasPrefix("AXText") { return false }
+                if !HIDUserActionPolicy.nonTextFocusRole(role) { return false }
             default: return false
             }
         }
@@ -162,6 +162,10 @@ public struct OrderedRuleMatcher {
                 if name == HIDUserActionPolicy.focusVariable, let guardedRole { return guardedRole }
                 if let value = cache[name] { return value }
                 guard !unavailable, let value = variable(name) else {
+                    unavailable = true
+                    return "0"
+                }
+                if name == HIDUserActionPolicy.focusVariable && !HIDUserActionPolicy.validFocusRole(value) {
                     unavailable = true
                     return "0"
                 }

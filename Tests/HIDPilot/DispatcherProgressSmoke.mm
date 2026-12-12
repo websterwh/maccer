@@ -27,6 +27,31 @@ int main() {
     using namespace std::chrono_literals;
     pqrs::dispatcher::extra::initialize_shared_dispatcher();
     bool passed = true;
+    {
+        RoutingWindow window;
+        auto now = RoutingWindow::Clock::now();
+        passed &= !window.fresh(now);
+        passed &= window.begin(now);
+        passed &= !window.begin(now + 90ms);
+        passed &= window.fresh(now + 99ms) && !window.fresh(now + 100ms);
+        RoutingScope outer;
+        { RoutingScope nested; passed &= !nested.entered && routing.busy; }
+        passed &= outer.entered && routing.busy;
+    }
+    passed &= !routing.busy;
+    @autoreleasepool {
+        NSMutableDictionary *session = [@{ (__bridge NSString *)kCGSessionUserIDKey: @501,
+            (__bridge NSString *)kCGSessionOnConsoleKey: @YES,
+            (__bridge NSString *)kCGSessionLoginDoneKey: @YES } mutableCopy];
+        auto state = (__bridge CFDictionaryRef)session;
+        passed &= session_matches(state, 501) && !session_matches(state, 502);
+        session[@"CGSSessionScreenIsLocked"] = @YES;
+        passed &= !session_matches(state, 501);
+        session[@"CGSSessionScreenIsLocked"] = @"false";
+        passed &= !session_matches(state, 501);
+        session[@"CGSSessionScreenIsLocked"] = @NO;
+        passed &= session_matches(state, 501);
+    }
 
     // Healthy FIFO: scheduled markers progress quickly without a device or
     // daemon, and the next report budget reservation is admitted.

@@ -1,7 +1,7 @@
 /// Bounded aggregate timing with no per-event sample storage or input data.
 /// Quantiles are upper bounds of fixed histogram buckets, not exact samples.
 public struct LatencyDistribution {
-    public static let bounds: [UInt64] = [100_000, 250_000, 500_000, 1_000_000,
+    public static let bounds: [UInt64] = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 100_000, 250_000, 500_000, 1_000_000,
         2_000_000, 4_000_000, 8_000_000, 12_000_000, 16_000_000, 25_000_000,
         40_000_000, 55_000_000, 80_000_000, 100_000_000, 150_000_000,
         250_000_000, 500_000_000, 1_000_000_000]

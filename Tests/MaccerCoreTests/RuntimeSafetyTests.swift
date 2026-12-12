@@ -46,6 +46,51 @@ final class RuntimeSafetyTests: XCTestCase {
         XCTAssertEqual(gate.complete(later), .accepted)
     }
 
+    func testLockedConsoleCannotAuthorizeEvenWhenLoginRemainsActive() {
+        var session: [String: Any] = ["kCGSSessionUserIDKey": 501,
+           "kCGSSessionOnConsoleKey": true, "kCGSessionLoginDoneKey": true]
+        XCTAssertFalse(ConsoleSession.accepts(nil, uid: 501))
+        XCTAssertFalse(ConsoleSession.accepts(session as NSDictionary, uid: 502))
+        XCTAssertTrue(ConsoleSession.accepts(session as NSDictionary, uid: 501))
+        for malformed in [true, "no", 0, NSNull()] as [Any] {
+            session["CGSSessionScreenIsLocked"] = malformed
+            XCTAssertFalse(ConsoleSession.accepts(session as NSDictionary, uid: 501))
+        }
+        session["CGSSessionScreenIsLocked"] = false
+        XCTAssertTrue(ConsoleSession.accepts(session as NSDictionary, uid: 501))
+        session["kCGSSessionOnConsoleKey"] = false
+        XCTAssertFalse(ConsoleSession.accepts(session as NSDictionary, uid: 501))
+    }
+
+    func testTimingBoundsIncludeSubMillisecondMedianAndOutliers() {
+        var d = LatencyDistribution()
+        for _ in 0..<51 { d.record(6_500) }
+        for _ in 0..<44 { d.record(30_000) }
+        for _ in 0..<4 { d.record(140_479_000) }
+        d.record(636_000_000)
+        XCTAssertEqual(d.percentileUpperBound(0.50), 8_000)
+        XCTAssertEqual(d.percentileUpperBound(0.95), 32_000)
+        XCTAssertEqual(d.percentileUpperBound(0.99), 150_000_000)
+        XCTAssertEqual(d.overBudget, 5)
+        XCTAssertEqual(d.peak, 636_000_000)
+    }
+
+    func testProtectedRoleCannotExposeFallback() {
+        let input = Stroke(code: 14)
+        var first = RemapRule(title: "Focus", input: input, actions: [Action(stroke: Stroke(code: 9))])
+        first.conditions = [Condition(type: "focused_nontext")]
+        let fallback = RemapRule(title: "Fallback", input: input, actions: [Action(stroke: Stroke(code: 0))])
+        let matcher = OrderedRuleMatcher([first, fallback])
+        for role in ["AXSecureTextField", "AXUnknown", "AX", "AXTextField\n"] {
+            if case .unavailable = matcher.resolve(input, bundle: "org.mozilla.firefox", path: "", variable: { _ in role }) {}
+            else { XCTFail("Unsafe focus authorized") }
+            var router = HIDInputRouter(rules: [first, fallback], focusResolver: { _ in role })
+            let reports = router.process(route: .keyboard, device: 1, usage: 8, value: 1,
+                context: HIDApplicationContext(bundle: "org.mozilla.firefox", processID: 42))
+            XCTAssertEqual(reports, [.keyboard(.init(keys: [8]))])
+        }
+    }
+
     func testLatencyHistogramBoundsAndOverflowBucket() {
         var distribution = LatencyDistribution()
         XCTAssertNil(distribution.percentileUpperBound(0.95))

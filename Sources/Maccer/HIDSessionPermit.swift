@@ -44,12 +44,8 @@ final class HIDSessionPermit {
         self.registryIDs = Set(registryIDs)
 
         var audit = auditinfo_addr()
-        let session = CGSessionCopyCurrentDictionary() as NSDictionary?
         guard getaudit_addr(&audit, Int32(MemoryLayout<auditinfo_addr>.size)) == 0,
-              audit.ai_asid > 0,
-              (session?["kCGSSessionUserIDKey"] as? NSNumber)?.uint32Value == getuid(),
-              (session?["kCGSSessionOnConsoleKey"] as? Bool) == true,
-              (session?["kCGSessionLoginDoneKey"] as? Bool) == true else {
+              audit.ai_asid > 0, ConsoleSession.current() else {
             throw CocoaError(.fileWriteNoPermission)
         }
 
@@ -113,10 +109,7 @@ final class HIDSessionPermit {
         var currentAudit = auditinfo_addr()
         guard getaudit_addr(&currentAudit, Int32(MemoryLayout<auditinfo_addr>.size)) == 0,
               currentAudit.ai_asid == authorizedAuditSession else { return false }
-        let session = CGSessionCopyCurrentDictionary() as NSDictionary?
-        return (session?["kCGSSessionUserIDKey"] as? NSNumber)?.uint32Value == getuid() &&
-            (session?["kCGSSessionOnConsoleKey"] as? Bool) == true &&
-            (session?["kCGSessionLoginDoneKey"] as? Bool) == true
+        return ConsoleSession.current()
     }
 
     private func claimedPIDLocked() -> pid_t? {

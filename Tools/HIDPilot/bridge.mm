@@ -572,6 +572,28 @@ bool no_keys_down(IOHIDDeviceRef device) {
     CFRelease(elements);
     return result;
 }
+bool session_matches(CFDictionaryRef session, uid_t uid) {
+    if (!session || !uid) return false;
+    auto locked = CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked"));
+    if (locked && locked != kCFBooleanFalse) return false;
+    auto on_console = CFDictionaryGetValue(session, kCGSessionOnConsoleKey);
+    auto logged_in = CFDictionaryGetValue(session, kCGSessionLoginDoneKey);
+    auto session_uid = CFDictionaryGetValue(session, kCGSessionUserIDKey);
+    int32_t graphical_uid = -1;
+    return on_console == kCFBooleanTrue && logged_in == kCFBooleanTrue && session_uid &&
+        CFGetTypeID(session_uid) == CFNumberGetTypeID() &&
+        CFNumberGetValue(static_cast<CFNumberRef>(session_uid), kCFNumberSInt32Type, &graphical_uid) &&
+        graphical_uid == static_cast<int32_t>(uid);
+}
+
+bool console_matches(uid_t uid) {
+    auto session = CGSessionCopyCurrentDictionary();
+    if (!session) return false;
+    bool valid = session_matches(session, uid);
+    CFRelease(session);
+    return valid;
+}
+
 bool gui_console_authorized() {
     // Sudo must inherit the actively logged-in user's audit/WindowServer
     // session. Console UID alone would admit a helper from a different login.
@@ -583,17 +605,7 @@ bool gui_console_authorized() {
     if (!sudo_uid || uid == 0 || std::to_string(uid) != sudo_uid) return false;
     auditinfo_addr_t audit {};
     if (getaudit_addr(&audit, sizeof(audit)) != 0 || audit.ai_asid <= 0) return false;
-    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
-    if (!session) return false;
-    auto on_console = CFDictionaryGetValue(session, kCGSessionOnConsoleKey);
-    auto logged_in = CFDictionaryGetValue(session, kCGSessionLoginDoneKey);
-    auto session_uid = CFDictionaryGetValue(session, kCGSessionUserIDKey);
-    int32_t graphical_uid = -1;
-    bool valid = on_console == kCFBooleanTrue && logged_in == kCFBooleanTrue && session_uid &&
-        CFGetTypeID(session_uid) == CFNumberGetTypeID() &&
-        CFNumberGetValue(static_cast<CFNumberRef>(session_uid), kCFNumberSInt32Type, &graphical_uid) &&
-        graphical_uid == static_cast<int32_t>(uid);
-    CFRelease(session);
+    bool valid = console_matches(uid);
     return valid && !secure_input_active_or_unknown() &&
            NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.length > 0;
 }
@@ -848,6 +860,27 @@ std::chrono::steady_clock::time_point last_motion_permit_check =
     std::chrono::steady_clock::time_point{};
 uint32_t last_pointer_buttons = 0;
 
+// Guard the whole operation, including foreground lookup and callbacks
+// nested by OS IPC. Never let a nested value replace the outer deadline.
+struct RoutingWindow {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point deadline {};
+    bool busy = false;
+    bool begin(Clock::time_point now) {
+        if (busy) return false;
+        busy = true;
+        deadline = now + std::chrono::milliseconds(100);
+        return true;
+    }
+    bool fresh(Clock::time_point now) const { return busy && now < deadline; }
+};
+RoutingWindow routing;
+struct RoutingScope {
+    bool entered = routing.begin(RoutingWindow::Clock::now());
+    ~RoutingScope() { if (entered) routing.busy = false; }
+    bool valid() const { return entered && routing.fresh(RoutingWindow::Clock::now()); }
+};
+
 bool output_still_authorized(bool plain_motion) {
     if (!live_permit || !live_lease) { lost = true; return false; }
     const auto now = std::chrono::steady_clock::now();
@@ -855,9 +888,10 @@ bool output_still_authorized(bool plain_motion) {
     // control or pointer-button change. Only state-free relative motion may
     // amortize those syscalls, and never for more than 10 milliseconds.
     if (!plain_motion || now - last_motion_permit_check >= std::chrono::milliseconds(10)) {
-        if (!live_permit->valid() || !live_lease->valid()) { lost = true; return false; }
+        if (!live_permit->valid() || !live_lease->valid() || !console_matches(live_permit->owner_uid)) { lost = true; return false; }
         last_motion_permit_check = now;
     }
+    if (interrupted || lost || !routing.fresh(RoutingWindow::Clock::now())) { lost = true; return false; }
     return true;
 }
 
@@ -896,6 +930,8 @@ bool other_remapper_active() {
 }
 void removed(void *, IOReturn, void *) { lost = true; }
 void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef value) {
+    RoutingScope operation;
+    if (!operation.entered) { lost = true; return; }
     auto *device = static_cast<Device *>(device_context);
     if (!device || result != kIOReturnSuccess || !value || !ready ||
         !transport_connected || failed || lost || interrupted ||
@@ -930,8 +966,7 @@ void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef 
         // router. Only entirely stateless relative motion may use the
         // existing <=10ms cached ownership check.
         if (!output_still_authorized(plain_motion)) return;
-        if (!foreground.read(&bundle, &path, false, plain_motion)) { lost = true; return; }
-        const auto began = std::chrono::steady_clock::now();
+        if (!foreground.read(&bundle, &path, false, plain_motion) || secure_input_active_or_unknown() || lost || interrupted || !operation.valid()) { lost = true; return; }
         context_free_motion_callback = plain_motion;
         in_callback = true;
         callback(callback_context, device->id, route, (uint16_t)usage, v, bundle.UTF8String, path.UTF8String, (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0, foreground.pid);
@@ -939,8 +974,7 @@ void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef 
         context_free_motion_callback = false;
         // The GUI broker has an 80ms request deadline. A slower synchronous
         // callback cannot safely keep a seized physical device responsive.
-        if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(100) ||
-            secure_input_active_or_unknown()) lost = true;
+        if (secure_input_active_or_unknown() || !operation.valid()) lost = true;
     }
 }
 }
@@ -1211,15 +1245,16 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
                 // switch or while protected system UI is in focus.
                 @autoreleasepool {
                     NSString *bundle = nil, *path = nil;
-                    if (!foreground.read(&bundle, &path, true)) { lost = true; }
+                    RoutingScope operation;
+                    if (!operation.entered || !console_matches(permit.owner_uid) ||
+                        !foreground.read(&bundle, &path, true) || secure_input_active_or_unknown() ||
+                        lost || interrupted || !operation.valid()) { lost = true; }
                     else {
-                        const auto began = std::chrono::steady_clock::now();
                         in_callback = true;
                         tick(context, bundle.UTF8String, path.UTF8String,
                              (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0, foreground.pid);
                         in_callback = false;
-                        if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(100) ||
-                            secure_input_active_or_unknown()) lost = true;
+                        if (secure_input_active_or_unknown() || !operation.valid()) lost = true;
                     }
                 }
             }
