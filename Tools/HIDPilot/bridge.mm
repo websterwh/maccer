@@ -594,6 +594,28 @@ bool console_matches(uid_t uid) {
     return valid;
 }
 
+bool input_session_matches(uid_t uid, au_asid_t audit) {
+    static const auto root = IORegistryGetRootEntry(kIOMainPortDefault);
+    if (!root || audit <= 0) return false;
+    auto property = IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleUsers"), kCFAllocatorDefault, 0);
+    if (!property) return false;
+    auto users = static_cast<CFArrayRef>(property);
+    bool ok = CFGetTypeID(property) == CFArrayGetTypeID() && CFArrayGetCount(users) <= 64;
+    bool found = false;
+    for (CFIndex i = 0; ok && i < CFArrayGetCount(users); ++i) {
+        auto row = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(users, i));
+        if (!row || CFGetTypeID(row) != CFDictionaryGetTypeID()) { ok = false; break; }
+        if (CFDictionaryGetValue(row, kCGSessionOnConsoleKey) == kCFBooleanFalse) continue;
+        auto id = static_cast<CFNumberRef>(CFDictionaryGetValue(row, CFSTR("kCGSSessionAuditIDKey")));
+        int32_t value = -1;
+        ok = !found && session_matches(row, uid) && id && CFGetTypeID(id) == CFNumberGetTypeID() &&
+            CFNumberGetValue(id, kCFNumberSInt32Type, &value) && value == audit;
+        found = true;
+    }
+    CFRelease(property);
+    return ok && found;
+}
+
 bool gui_console_authorized() {
     // Sudo must inherit the actively logged-in user's audit/WindowServer
     // session. Console UID alone would admit a helper from a different login.
@@ -605,7 +627,7 @@ bool gui_console_authorized() {
     if (!sudo_uid || uid == 0 || std::to_string(uid) != sudo_uid) return false;
     auditinfo_addr_t audit {};
     if (getaudit_addr(&audit, sizeof(audit)) != 0 || audit.ai_asid <= 0) return false;
-    bool valid = console_matches(uid);
+    bool valid = console_matches(uid) && input_session_matches(uid, audit.ai_asid);
     return valid && !secure_input_active_or_unknown() &&
            NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.length > 0;
 }
@@ -888,7 +910,7 @@ bool output_still_authorized(bool plain_motion) {
     // control or pointer-button change. Only state-free relative motion may
     // amortize those syscalls, and never for more than 10 milliseconds.
     if (!plain_motion || now - last_motion_permit_check >= std::chrono::milliseconds(10)) {
-        if (!live_permit->valid() || !live_lease->valid() || !console_matches(live_permit->owner_uid)) { lost = true; return false; }
+        if (!live_permit->valid() || !live_lease->valid() || !input_session_matches(live_permit->owner_uid, live_permit->audit_session)) { lost = true; return false; }
         last_motion_permit_check = now;
     }
     if (interrupted || lost || !routing.fresh(RoutingWindow::Clock::now())) { lost = true; return false; }
@@ -1246,7 +1268,7 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
                 @autoreleasepool {
                     NSString *bundle = nil, *path = nil;
                     RoutingScope operation;
-                    if (!operation.entered || !console_matches(permit.owner_uid) ||
+                    if (!operation.entered || !input_session_matches(permit.owner_uid, permit.audit_session) ||
                         !foreground.read(&bundle, &path, true) || secure_input_active_or_unknown() ||
                         lost || interrupted || !operation.valid()) { lost = true; }
                     else {

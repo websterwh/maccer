@@ -58,7 +58,14 @@ final class RuntimeSafetyTests: XCTestCase {
         }
         session["CGSSessionScreenIsLocked"] = false
         XCTAssertTrue(ConsoleSession.accepts(session as NSDictionary, uid: 501))
+        session["kCGSSessionAuditIDKey"] = 42
+        let active = session as NSDictionary
+        XCTAssertTrue(ConsoleSession.acceptsInput([active], uid: 501, audit: 42))
+        XCTAssertFalse(ConsoleSession.acceptsInput([active], uid: 501, audit: 41))
+        XCTAssertFalse(ConsoleSession.acceptsInput([active, active], uid: 501, audit: 42))
         session["kCGSSessionOnConsoleKey"] = false
+        XCTAssertTrue(ConsoleSession.acceptsInput([session as NSDictionary, active], uid: 501, audit: 42))
+        XCTAssertFalse(ConsoleSession.acceptsInput([session as NSDictionary], uid: 501, audit: 42))
         XCTAssertFalse(ConsoleSession.accepts(session as NSDictionary, uid: 501))
     }
 

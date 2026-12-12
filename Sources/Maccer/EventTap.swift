@@ -307,7 +307,7 @@ final class EventTap {
                     durations.append((phase, DispatchTime.now().uptimeNanoseconds - start))
                     return result
                 }
-                let allowed = check(.console) { ConsoleSession.current() } &&
+                let allowed = check(.console) { ConsoleSession.inputAllowed() } &&
                     check(.accessibilityTrust) { AXIsProcessTrusted() } &&
                     check(.listenPermission) { CGPreflightListenEventAccess() } &&
                     check(.postPermission) { CGPreflightPostEventAccess() }

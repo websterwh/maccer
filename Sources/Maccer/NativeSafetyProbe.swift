@@ -23,7 +23,7 @@ enum NativeSafetyProbe {
     private static let activationReader = BoundedFreshQuery<Bool>(
         label: "com.websterwh.maccer.neutral-input", maximumWait: 0.030)
     static func secureInputActiveOrUnknown(deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 0.012) -> Bool {
-        secureReader.read(deadline: deadline) { _ in !ConsoleSession.current() || IsSecureEventInputEnabled() } ?? true
+        secureReader.read(deadline: deadline) { _ in !ConsoleSession.inputAllowed() || IsSecureEventInputEnabled() } ?? true
     }
 
     static func readiness() -> RemappingReadiness {
@@ -58,7 +58,7 @@ enum NativeSafetyProbe {
     static func canActivate(menuTracking: Bool) -> Bool {
         guard !menuTracking else { return false }
         return activationReader.read(deadline: ProcessInfo.processInfo.systemUptime + 0.030) { deadline in
-            guard ConsoleSession.current(), !IsSecureEventInputEnabled(), ProcessInfo.processInfo.systemUptime < deadline else { return false }
+            guard ConsoleSession.current(), ConsoleSession.inputAllowed(), !IsSecureEventInputEnabled(), ProcessInfo.processInfo.systemUptime < deadline else { return false }
             let flags = CGEventSource.flagsState(.hidSystemState).rawValue
             for index in 0..<32 {
                 guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
