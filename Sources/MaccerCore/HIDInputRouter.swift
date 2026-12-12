@@ -21,6 +21,7 @@ public struct HIDInputRouter {
         var target: HIDKeyboardReport
         var bundle: String
         var path: String
+        var processID: Int32?
     }
     private var keyboard: HIDKeyboardEngine
     private var auxiliary = HIDAuxiliaryEngine()
@@ -37,14 +38,22 @@ public struct HIDInputRouter {
         }
     }
     private let pointerRules: [UInt16: [PointerCandidate]]
+    private let scope: ApplicationScope
     private var gesture: Gesture?
     private var endedGestures: Set<Button> = []
     private var invalidInput = false
     public var failed: Bool { invalidInput || keyboard.capacityExceeded || auxiliary.failed }
+    /// Plain X/Y motion cannot start an action. Only context-sensitive held
+    /// state needs per-motion foreground IPC; all other routes and ticks
+    /// still use a freshly checked application identity.
+    public var requiresFreshMotionContext: Bool { gesture != nil || keyboard.hasContextSensitiveState }
 
-    public init(rules: [RemapRule], allowUserActions: Bool = false,
+    public init(rules: [RemapRule], allowUserActions: Bool = false, allowFinderDeletion: Bool = false,
+                scope: ApplicationScope = ApplicationScope(systemWide: false, identifiers: []),
                 focusResolver: ((HIDUserActionRequest) -> String?)? = nil) {
-        keyboard = HIDKeyboardEngine(rules: rules, allowUserActions: allowUserActions, focusResolver: focusResolver)
+        keyboard = HIDKeyboardEngine(rules: rules, allowUserActions: allowUserActions,
+                                     allowFinderDeletion: allowFinderDeletion, focusResolver: focusResolver)
+        self.scope = scope
         pointerRules = Dictionary(grouping: rules.filter { $0.enabled && $0.input.kind == "mouse" }.map(PointerCandidate.init)) {
             $0.full.rule.input.code
         }
@@ -62,9 +71,9 @@ public struct HIDInputRouter {
         }
     }
 
-    private func pointerMatch(usage: UInt16, context: HIDApplicationContext?) -> RemapRule? {
-        guard (1...32).contains(usage), let context, !InputSafety.excludedApplication(context.bundle),
-              let candidates = pointerRules[usage - 1] else { return nil }
+    private func pointerMatch(usage: UInt16, context: HIDApplicationContext?) -> (consumed: UInt64, output: Stroke)? {
+        guard (1...32).contains(usage), let context, !InputSafety.excludedApplication(context.bundle) else { return nil }
+        let candidates = pointerRules[usage - 1] ?? []
         let flags = HIDKeyboardUsage.flags(keyboard.physicalModifierBits) | (context.capsLock ? Modifiers.caps : 0)
         let input = Stroke(kind: "mouse", code: usage - 1, modifiers: flags & Modifiers.all, sides: flags & Modifiers.sideMask)
         for candidate in candidates where candidate.full.rule.matches(input) {
@@ -77,7 +86,14 @@ public struct HIDInputRouter {
                 if candidate.appOnly.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) { return nil }
                 continue
             }
-            if candidate.full.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) { return r }
+            if candidate.full.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }),
+               let output = r.actions.first?.stroke { return (r.input.modifiers, output) }
+        }
+        // The native app's legacy Ctrl-click scope is a separate preference,
+        // not an imported rule. Only consider it after explicit rule priority.
+        if usage == 1, flags & Modifiers.control != 0,
+           flags & (Modifiers.command | Modifiers.option) == 0, scope.contains(context.bundle) {
+            return (Modifiers.control, Stroke(kind: "mouse", code: 0, modifiers: Modifiers.command))
         }
         return nil
     }
@@ -96,7 +112,7 @@ public struct HIDInputRouter {
     public mutating func advance(context: HIDApplicationContext?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDOutputReport] {
         guard !failed else { return [] }
         var result: [HIDOutputReport] = []
-        if let g = gesture, (g.bundle != context?.bundle || g.path != context?.path) {
+        if let g = gesture, (g.bundle != context?.bundle || g.path != context?.path || g.processID != context?.processID) {
             result += finishGesture(interrupted: true)
         }
         result += keyboard.advance(context: context, now: now).map(HIDOutputReport.keyboard)
@@ -143,15 +159,15 @@ public struct HIDInputRouter {
                 result += keyboard.endMappedHolds().map(HIDOutputReport.keyboard)
             }
             if !hadKey, value == 1, auxiliary.buttonMask == 0, keyboard.currentReport.keys.isEmpty,
-               let rule = pointerMatch(usage: usage, context: context),
-               let stroke = rule.actions.first?.stroke {
+               let mapping = pointerMatch(usage: usage, context: context) {
+                let stroke = mapping.output
                 let physical = HIDKeyboardUsage.flags(keyboard.physicalModifierBits)
-                let remaining = physical & ~(rule.input.modifiers | Modifiers.sideBits(for: rule.input.modifiers))
+                let remaining = physical & ~(mapping.consumed | Modifiers.sideBits(for: mapping.consumed))
                 let targetBits = HIDKeyboardUsage.bits(remaining | stroke.modifiers | (stroke.sides ?? 0),
                                                        preferring: keyboard.physicalModifierBits)
                 let baseline = keyboard.currentReport
                 let target = HIDKeyboardReport(modifiers: targetBits)
-                gesture = Gesture(input: input, output: stroke.code + 1, baseline: baseline, target: target, bundle: context?.bundle ?? "", path: context?.path ?? "")
+                gesture = Gesture(input: input, output: stroke.code + 1, baseline: baseline, target: target, bundle: context?.bundle ?? "", path: context?.path ?? "", processID: context?.processID)
                 if baseline != target { result.append(.keyboard(target)) }
                 result += auxiliary.process(route: .button, device: device, usage: stroke.code + 1, value: 1).map(HIDOutputReport.auxiliary)
                 return result

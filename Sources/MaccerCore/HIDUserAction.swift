@@ -5,17 +5,19 @@ import Foundation
 /// boundary. Commands, application names and other executable arguments are
 /// taken exclusively from the user's immutable authorized rule snapshot.
 public struct HIDUserActionRequest: Codable, Equatable {
-    public enum Purpose: String, Codable { case action, focus }
+    public enum Purpose: String, Codable, Hashable { case action, focus, finderDeletion }
     public let purpose: Purpose
     public let ruleID: UUID
     public let bundle: String
     public let path: String
+    public let processID: Int32?
     public let issuedAt: TimeInterval
     public init(ruleID: UUID, context: HIDApplicationContext, issuedAt: TimeInterval, purpose: Purpose = .action) {
         self.purpose = purpose
         self.ruleID = ruleID
         bundle = context.bundle
         path = context.path
+        processID = context.processID
         self.issuedAt = issuedAt
     }
 }
@@ -23,12 +25,17 @@ public struct HIDUserActionRequest: Codable, Equatable {
 public struct HIDUserActionPolicy {
     private let rules: [UUID: CompiledRule]
     private let focusRules: [UUID: CompiledRule]
+    private let finderDeletionRules: [UUID: CompiledRule]
     public static let focusVariable = "accessibility.focused_ui_element.role_string"
 
     public init(rules: [RemapRule]) {
         let groups = Dictionary(grouping: rules, by: \.id)
         self.rules = groups.compactMapValues { group in
             guard group.count == 1, let rule = group.first, Self.supports(rule) else { return nil }
+            return CompiledRule(rule)
+        }
+        finderDeletionRules = groups.compactMapValues { group in
+            guard group.count == 1, let rule = group.first, HIDFinderDeletionPolicy.supports(rule) else { return nil }
             return CompiledRule(rule)
         }
         focusRules = groups.compactMapValues { group in
@@ -67,7 +74,8 @@ public struct HIDUserActionPolicy {
               let action = rule.actions.first, action.stroke == nil, action.lazy != true,
               !action.repeats, rule.conditions.allSatisfy(isAppCondition) else { return false }
         switch action.kind {
-        case "shell", "open": return !action.value.isEmpty
+        case "shell": return !action.value.isEmpty && action.value != HIDFinderDeletionPolicy.importedCommand
+        case "open": return !action.value.isEmpty
         case "displaySleep", "missionControl": return true
         default: return false
         }
@@ -76,7 +84,7 @@ public struct HIDUserActionPolicy {
     public func authorize(_ request: HIDUserActionRequest, current: HIDApplicationContext?,
                           now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Action? {
         guard request.purpose == .action, let current, !InputSafety.excludedApplication(current.bundle),
-              request.bundle == current.bundle, request.path == current.path,
+              request.bundle == current.bundle, request.path == current.path, request.processID == current.processID,
               request.issuedAt.isFinite, now.isFinite,
               now >= request.issuedAt, now - request.issuedAt <= 0.100,
               let candidate = rules[request.ruleID],
@@ -91,13 +99,28 @@ public struct HIDUserActionPolicy {
     public func authorizeFocus(_ request: HIDUserActionRequest, current: HIDApplicationContext?,
                                now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard request.purpose == .focus, let current, !InputSafety.excludedApplication(current.bundle),
-              request.bundle == current.bundle, request.path == current.path,
+              request.bundle == current.bundle, request.path == current.path, request.processID == current.processID,
               request.issuedAt.isFinite, now.isFinite, now >= request.issuedAt,
               now - request.issuedAt <= HIDActionSocket.timeout,
               let candidate = focusRules[request.ruleID],
               !current.path.isEmpty || !candidate.rule.conditions.contains(where: { !$0.paths.isEmpty })
         else { return false }
         return candidate.matches(candidate.rule.input, bundle: current.bundle, path: current.path, variable: { _ in "0" })
+    }
+
+    public func authorizeFinderDeletion(_ request: HIDUserActionRequest, current: HIDApplicationContext?,
+                                        focusRole: String?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard request.purpose == .finderDeletion, let current,
+              current.bundle == "com.apple.finder", request.bundle == current.bundle, request.path == current.path,
+              request.processID == current.processID,
+              let focusRole, Self.validFocusRole(focusRole), !focusRole.hasPrefix("AXText"),
+              request.issuedAt.isFinite, now.isFinite, now >= request.issuedAt,
+              now - request.issuedAt <= HIDActionSocket.timeout,
+              let candidate = finderDeletionRules[request.ruleID] else { return false }
+        let modifiers = candidate.rule.input.modifiers | (current.capsLock ? Modifiers.caps : 0)
+        let input = Stroke(code: candidate.rule.input.code, modifiers: modifiers)
+        return candidate.matches(input, bundle: current.bundle, path: current.path,
+                                 variable: { $0 == Self.focusVariable ? focusRole : "0" })
     }
 
     public static func validFocusRole(_ role: String) -> Bool {
@@ -159,6 +182,15 @@ public enum HIDActionSocket {
               length == MemoryLayout<pid_t>.size, pid > 0,
               expectedPID == nil || pid == expectedPID else { return nil }
         return pid
+    }
+
+    public static func peerToken(_ fd: Int32, uid: uid_t, pid: pid_t) -> Data? {
+        guard peer(fd, uid: uid, pid: pid) != nil else { return nil }
+        var token = audit_token_t()
+        var length = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
+              length == MemoryLayout<audit_token_t>.size else { return nil }
+        return withUnsafeBytes(of: &token) { Data($0) }
     }
 
     private static func wait(_ fd: Int32, event: Int16, deadline: TimeInterval) -> Bool {

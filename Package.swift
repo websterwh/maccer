@@ -7,7 +7,8 @@ let package = Package(
     products: [.executable(name: "Maccer", targets: ["Maccer"])],
     targets: [
         .target(name: "MaccerCore"),
-        .executableTarget(name: "Maccer", dependencies: ["MaccerCore"]),
-        .testTarget(name: "MaccerCoreTests", dependencies: ["MaccerCore"])
+        .target(name: "MaccerUserActions", dependencies: ["MaccerCore"]),
+        .executableTarget(name: "Maccer", dependencies: ["MaccerCore", "MaccerUserActions"]),
+        .testTarget(name: "MaccerCoreTests", dependencies: ["MaccerCore", "MaccerUserActions"])
     ]
 )

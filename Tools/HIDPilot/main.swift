@@ -13,8 +13,8 @@ private final class Pilot {
     let socketPath: String
     let owner: uid_t
     let appPID: pid_t
-    init(rules: [RemapRule], socketPath: String, owner: uid_t, appPID: pid_t) {
-        router = HIDInputRouter(rules: rules, allowUserActions: true, focusResolver: { request in
+    init(rules: [RemapRule], scope: ApplicationScope, socketPath: String, owner: uid_t, appPID: pid_t) {
+        router = HIDInputRouter(rules: rules, allowUserActions: true, allowFinderDeletion: true, scope: scope, focusResolver: { request in
             let deadline = request.issuedAt + HIDActionSocket.timeout
             let fd = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID, deadline: deadline)
             guard fd >= 0 else { return nil }
@@ -32,8 +32,17 @@ private final class Pilot {
         let fd = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID, deadline: deadline)
         guard fd >= 0 else { return false }
         defer { close(fd) }
-        return HIDActionSocket.send(request, fd: fd, deadline: deadline) &&
-            HIDActionSocket.read(fd, count: 1, deadline: deadline) == [1]
+        guard HIDActionSocket.send(request, fd: fd, deadline: deadline),
+              var reply = HIDActionSocket.read(fd, count: 1, deadline: deadline) else { return false }
+        if request.purpose == .finderDeletion && reply == [2] {
+            // A prepared snapshot cannot be acted on until this live
+            // input request explicitly commits it over the same socket.
+            guard HIDActionSocket.write(fd, bytes: [3], deadline: deadline),
+                  let committed = HIDActionSocket.read(fd, count: 1, deadline: deadline) else { return false }
+            reply = committed
+        }
+        // Explicit denial is a safe no-op; lost transport aborts capture.
+        return reply == [1] || reply == [0]
     }
 
     func emit(_ reports: [HIDOutputReport]) {
@@ -92,7 +101,9 @@ if args.count == 3 && args[1] == "--check-rules" {
     do {
         let rules = try loadRules(args[2], owner: getuid()).rules.filter(\.enabled)
         let supported = rules.filter { HIDKeyboardEngine.supports($0, allowUserActions: true, allowFocus: true) || HIDInputRouter.supportsPointer($0) }.count
+        let guardedDeletion = rules.filter(HIDFinderDeletionPolicy.supports).count
         print("Enabled rules: \(rules.count); structurally supported: \(supported); not supported: \(rules.count - supported)")
+        print("Additional guarded Finder deletion candidates: \(guardedDeletion) (require validated live Finder selection and permissions)")
         print("Structural compatibility only. No input devices opened and no actions executed.")
         exit(0)
     } catch {
@@ -101,11 +112,11 @@ if args.count == 3 && args[1] == "--check-rules" {
     }
 }
 
-private let ids = args.count == 5 ? args[2].split(separator: ",", omittingEmptySubsequences: false).compactMap { UInt64($0) } : []
-guard args.count == 5, args[1] == "--pilot", (1...4).contains(ids.count),
+private let ids = args.count == 6 ? args[2].split(separator: ",", omittingEmptySubsequences: false).compactMap { UInt64($0) } : []
+guard args.count == 6, args[1] == "--pilot", (1...4).contains(ids.count),
       ids.count == args[2].split(separator: ",", omittingEmptySubsequences: false).count,
       ids.allSatisfy({ $0 != 0 }), Set(ids).count == ids.count, UUID(uuidString: args[4]) != nil else {
-    fputs("Usage: MaccerHIDPilot --list OR --check-rules <rules.json> OR --pilot <registry-id[,registry-id...]> <rules.json> <session-token>\n", stderr)
+    fputs("Usage: MaccerHIDPilot --list OR --check-rules <rules.json> OR --pilot <registry-id[,registry-id...]> <rules.json> <session-token> <scope-base64>\n", stderr)
     exit(2)
 }
 guard geteuid() == 0,
@@ -115,10 +126,16 @@ guard geteuid() == 0,
     exit(3)
 }
 do {
+    guard args[5].utf8.count <= 12000,
+          let scopeData = Data(base64Encoded: args[5]), scopeData.base64EncodedString() == args[5] else {
+        throw RuleError.invalid("Invalid scope")
+    }
+    let scope = try HIDScopeSnapshot.decode(scopeData)
+    let scopeDigest = SHA256.hash(data: scopeData).map { String(format: "%02x", $0) }.joined()
     let loaded = try loadRules(args[3], owner: owner)
     let pathDigest = SHA256.hash(data: Data(args[3].utf8)).map { String(format: "%02x", $0) }.joined()
     let appPID = ids.withUnsafeBufferPointer { selected in
-        maccer_hid_permit_owner_pid(selected.baseAddress, selected.count, args[4], pathDigest, loaded.digest)
+        maccer_hid_permit_owner_pid(selected.baseAddress, selected.count, args[4], pathDigest, loaded.digest, scopeDigest)
     }
     guard appPID > 0, let directory = HIDActionSocket.directory(uid: owner, token: args[4]) else {
         fputs("No live scoped application authorization. No input was opened.\n", stderr)
@@ -132,21 +149,24 @@ do {
         exit(4)
     }
     close(probe)
-    let pilot = Pilot(rules: loaded.rules, socketPath: socketPath, owner: owner, appPID: appPID)
+    let pilot = Pilot(rules: loaded.rules, scope: scope, socketPath: socketPath, owner: owner, appPID: appPID)
     let result = ids.withUnsafeBufferPointer { selected in
-        maccer_hid_run(selected.baseAddress, selected.count, args[4], pathDigest, loaded.digest, Unmanaged.passUnretained(pilot).toOpaque(), { context, device, rawRoute, usage, value, bundle, path, capsLock in
+        maccer_hid_run(selected.baseAddress, selected.count, args[4], pathDigest, loaded.digest, scopeDigest, Unmanaged.passUnretained(pilot).toOpaque(), { context, device, rawRoute, usage, value, bundle, path, capsLock, pid in
             guard let context else { maccer_hid_abort(); return }
             let p = Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue()
-            let app = bundle.map { HIDApplicationContext(bundle: String(cString: $0), path: path.map { String(cString: $0) } ?? "", capsLock: capsLock) }
+            let app = bundle.map { HIDApplicationContext(bundle: String(cString: $0), path: path.map { String(cString: $0) } ?? "", capsLock: capsLock, processID: pid) }
             guard let route = HIDReportRoute(rawValue: rawRoute) else { maccer_hid_abort(); return }
             let reports = p.router.process(route: route, device: device, usage: usage, value: value, context: app)
             p.emit(reports)
-        }, { context, bundle, path, capsLock in
+        }, { context, bundle, path, capsLock, pid in
             guard let context else { maccer_hid_abort(); return }
             let p = Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue()
-            let app = bundle.map { HIDApplicationContext(bundle: String(cString: $0), path: path.map { String(cString: $0) } ?? "", capsLock: capsLock) }
+            let app = bundle.map { HIDApplicationContext(bundle: String(cString: $0), path: path.map { String(cString: $0) } ?? "", capsLock: capsLock, processID: pid) }
             let reports = p.router.advance(context: app)
             p.emit(reports)
+        }, { context in
+            guard let context else { return true }
+            return Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue().router.requiresFreshMotionContext
         })
     }
     withExtendedLifetime(pilot) {}

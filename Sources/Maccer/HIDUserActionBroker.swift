@@ -1,8 +1,10 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Darwin
 import Foundation
 import MaccerCore
+import MaccerUserActions
 
 /// Lives only for an explicitly approved HID session in the logged-in GUI
 /// process. The privileged device helper cannot supply executable commands.
@@ -10,7 +12,36 @@ final class HIDUserActionBroker {
     private let permit: HIDSessionPermit
     private let policy: HIDUserActionPolicy
     private let source: DispatchSourceRead
-    private var active = true // main queue only
+    private let stateLock = NSLock()
+    private var active = true
+    private var deletionInFlight = false
+    private let deletionQueue = DispatchQueue(label: "com.websterwh.maccer.finder-deletion", qos: .userInitiated)
+    private struct RequestKey: Hashable {
+        let rule: UUID
+        let purpose: HIDUserActionRequest.Purpose
+        let issuedAt: TimeInterval
+    }
+    // Owned by the serial listener queue. Reject repeated requests within
+    // the validity window; no key history or persistent event recording.
+    private var recent: Set<RequestKey> = []
+    private var claimedPeerToken: Data?
+
+    private var isActive: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return active
+    }
+
+    private func beginDeletion() -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard active, !deletionInFlight else { return false }
+        deletionInFlight = true
+        return true
+    }
+
+    private func endDeletion() {
+        stateLock.lock(); defer { stateLock.unlock() }
+        deletionInFlight = false
+    }
 
     init(permit: HIDSessionPermit) throws {
         guard getuid() != 0, geteuid() == getuid(),
@@ -41,47 +72,130 @@ final class HIDUserActionBroker {
     private func accept(_ listener: Int32) {
         // Each connection handles exactly one bounded request. The socket
         // directory is private, but filesystem permissions alone do not
-        // authenticate the sending process: require kernel root credentials.
+        // authenticate the sending process: require the exact claimed helper
+        // PID and kernel root credentials, not just any root socket peer.
         let fd = Darwin.accept(listener, nil, nil)
         guard fd >= 0 else { return }
-        guard HIDActionSocket.configure(fd), HIDActionSocket.peer(fd, uid: 0) != nil,
+        defer { close(fd) }
+        guard isActive, HIDActionSocket.configure(fd), let pid = permit.claimedHelperPID,
+              let token = HIDActionSocket.peerToken(fd, uid: 0, pid: pid),
+              claimedPeerToken == nil || claimedPeerToken == token,
               let request = HIDActionSocket.receive(fd: fd, deadline: ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout)
-        else { close(fd); return }
-        DispatchQueue.main.async { [weak self] in
-            defer { close(fd) }
-            guard let self else { return }
-            self.handle(request, fd: fd)
-        }
+        else { return }
+        // AX reads and bounded socket IO run on this dedicated queue, not the
+        // native event tap's main run loop. The GUI action executor still
+        // dispatches actual application opening to the main queue.
+        claimedPeerToken = token
+        handle(request, fd: fd, peerPID: pid)
     }
 
-    private func handle(_ request: HIDUserActionRequest, fd: Int32) {
+    private func handle(_ request: HIDUserActionRequest, fd: Int32, peerPID: pid_t) {
         let deadline = request.issuedAt + HIDActionSocket.timeout
-        guard active, permit.isClaimed, ProcessInfo.processInfo.systemUptime < deadline,
+        let now = ProcessInfo.processInfo.systemUptime
+        guard request.issuedAt.isFinite, request.issuedAt <= now, now < deadline,
+              isActive, permit.claimedHelperPID == peerPID,
               let foreground = NSWorkspace.shared.frontmostApplication,
-              let bundle = foreground.bundleIdentifier
+              let bundle = foreground.bundleIdentifier, request.processID == foreground.processIdentifier
         else { return }
-        let context = HIDApplicationContext(bundle: bundle, path: foreground.bundleURL?.path ?? "")
+        recent = recent.filter { now - $0.issuedAt <= HIDActionSocket.timeout }
+        let key = RequestKey(rule: request.ruleID, purpose: request.purpose, issuedAt: request.issuedAt)
+        guard recent.count < 128, recent.insert(key).inserted else { return }
+        let context = HIDApplicationContext(bundle: bundle, path: foreground.bundleURL?.path ?? "",
+                                            capsLock: CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift),
+                                            processID: foreground.processIdentifier)
+        func deny() { _ = HIDActionSocket.write(fd, bytes: [0], deadline: deadline) }
         if request.purpose == .focus {
             guard policy.authorizeFocus(request, current: context),
                   let role = FocusedElementRole.read(app: foreground),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground.processIdentifier,
-                  active, permit.isClaimed else { return }
+                  isActive, permit.claimedHelperPID == peerPID else { deny(); return }
             _ = HIDActionSocket.sendFocusRole(role, fd: fd, deadline: deadline)
             return
         }
+        if request.purpose == .finderDeletion {
+            handleFinderDeletion(request, context: context, fd: fd, peerPID: peerPID, deadline: deadline)
+            return
+        }
         guard let action = policy.authorize(request, current: context),
-              active, permit.isClaimed,
-              HIDActionSocket.write(fd, bytes: [1], deadline: deadline) else { return }
+              isActive, permit.claimedHelperPID == peerPID,
+              HIDActionSocket.write(fd, bytes: [1], deadline: deadline) else { deny(); return }
         // Only an acknowledged, current, fully scoped request reaches the
         // same unprivileged action executor used by the native backend.
-        UserSessionActionExecutor.execute(action, valid: { [permit] in
-            permit.isClaimed && ProcessInfo.processInfo.systemUptime < deadline
+        UserSessionActionExecutor.execute(action, valid: { [weak self] in
+            guard let self else { return false }
+            return self.isActive && self.permit.claimedHelperPID == peerPID &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground.processIdentifier &&
+                ProcessInfo.processInfo.systemUptime < deadline
         })
     }
 
+    private func handleFinderDeletion(_ request: HIDUserActionRequest, context: HIDApplicationContext,
+                                      fd: Int32, peerPID: pid_t, deadline: TimeInterval) {
+        func deny() { _ = HIDActionSocket.write(fd, bytes: [0], deadline: deadline) }
+        guard context.bundle == "com.apple.finder", let finderPID = context.processID,
+              beginDeletion() else { deny(); return }
+        var queued = false
+        defer { if !queued { endDeletion() } }
+        guard let first = FinderSelectionAuthority.capture(processID: finderPID, deadline: deadline),
+              policy.authorizeFinderDeletion(request, current: context, focusRole: first.role),
+              let transaction = try? FinderDeletionTransaction(selection: first.urls),
+              transaction.stillMatchesSelection(first.urls),
+              isActive, permit.claimedHelperPID == peerPID,
+              HIDActionSocket.write(fd, bytes: [2], deadline: deadline),
+              HIDActionSocket.read(fd, count: 1, deadline: deadline) == [3],
+              let second = FinderSelectionAuthority.capture(processID: finderPID, deadline: deadline),
+              first.matches(second), transaction.stillMatchesSelection(second.urls),
+              policy.authorizeFinderDeletion(request, current: context, focusRole: second.role),
+              isActive, permit.claimedHelperPID == peerPID,
+              HIDActionSocket.write(fd, bytes: [1], deadline: deadline) else { deny(); return }
+        // The exact rule and selected inodes are now bound to a committed
+        // request. Never invoke its original shell string. Do filesystem
+        // work outside the input callback, with a fresh selection check
+        // before staging and cancellation on session or foreground loss.
+        queued = true
+        deletionQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.endDeletion() }
+            let startDeadline = deadline + 0.080
+            guard self.isActive, self.permit.claimedHelperPID == peerPID,
+                  let latest = FinderSelectionAuthority.capture(processID: finderPID, deadline: startDeadline),
+                  second.matches(latest), transaction.stillMatchesSelection(latest.urls),
+                  ProcessInfo.processInfo.systemUptime < startDeadline else { return }
+            let operationDeadline = ProcessInfo.processInfo.systemUptime + 2
+            var lastCheck: TimeInterval = -.infinity
+            var allowed = false
+            let result = transaction.execute {
+                let now = ProcessInfo.processInfo.systemUptime
+                guard self.isActive, now < operationDeadline else { return false }
+                // The manifest may contain many entries; avoid thousands
+                // of process/console IPC queries. Revocation is checked on
+                // every entry, foreground and process identity every 20ms.
+                if now - lastCheck >= 0.020 {
+                    lastCheck = now
+                    allowed = self.permit.claimedHelperPID == peerPID &&
+                        NSWorkspace.shared.frontmostApplication?.processIdentifier == finderPID
+                }
+                return allowed
+            }
+            if !result.recoveryDirectories.isEmpty {
+                // Only show this exceptional recovery notice if surviving
+                // data could not be restored without overwriting new files.
+                DispatchQueue.main.async {
+                    let alert = NSAlert()
+                    alert.messageText = "Finder deletion stopped"
+                    alert.informativeText = "Some surviving items could not be restored to their original names. Recover them from:\n" +
+                        result.recoveryDirectories.map(\.path).joined(separator: "\n")
+                    alert.runModal()
+                }
+            }
+        }
+    }
+
     func revoke() {
-        guard active else { return }
+        stateLock.lock()
+        guard active else { stateLock.unlock(); return }
         active = false
+        stateLock.unlock()
         source.cancel()
     }
 

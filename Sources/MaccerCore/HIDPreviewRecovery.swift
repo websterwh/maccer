@@ -11,11 +11,15 @@ public struct HIDPreviewRecovery {
         deadline = now + max(0, authorizationWindow)
     }
 
-    public mutating func shouldRestoreNative(leaseAvailable: Bool, now: TimeInterval) -> Bool {
+    public mutating func shouldRestoreNative(leaseAvailable: Bool, now: TimeInterval,
+                                             attempted: Bool = false, authorizationEnded: Bool = false) -> Bool {
         guard leaseAvailable else {
             observedHelper = true
             return false
         }
-        return observedHelper || now >= deadline
+        // A fast failed helper may acquire and release the lease between
+        // polling ticks. Its one-use claim is durable evidence of an attempt.
+        // A revoked unused authorization also no longer needs the full wait.
+        return observedHelper || attempted || authorizationEnded || now >= deadline
     }
 }

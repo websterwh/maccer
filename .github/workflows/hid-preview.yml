@@ -25,7 +25,7 @@ jobs:
           set +e
           .build/hid-probe/MaccerHIDDriverProbe
           probe_status=$?
-          .build/hid-probe/MaccerHIDPilot --pilot 1 /dev/null 00000000-0000-0000-0000-000000000001
+          .build/hid-probe/MaccerHIDPilot --pilot 1 /dev/null 00000000-0000-0000-0000-000000000001 eyJpZGVudGlmaWVycyI6W10sInN5c3RlbVdpZGUiOmZhbHNlfQ==
           pilot_status=$?
           set -e
           test "$probe_status" -eq 3

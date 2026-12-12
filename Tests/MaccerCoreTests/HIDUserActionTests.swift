@@ -94,6 +94,8 @@ final class HIDUserActionTests: XCTestCase {
         let server = accept(listener, nil, nil)
         guard server >= 0 else { return XCTFail() }
         XCTAssertEqual(HIDActionSocket.peer(server, uid: getuid(), pid: getpid()), getpid())
+        XCTAssertNotNil(HIDActionSocket.peerToken(server, uid: getuid(), pid: getpid()))
+        XCTAssertNil(HIDActionSocket.peerToken(server, uid: getuid(), pid: getpid() + 1))
         close(server)
         XCTAssertNil(HIDActionSocket.read(client, count: 1, deadline: deadline))
     }

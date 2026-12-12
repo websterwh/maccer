@@ -2,6 +2,7 @@ import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
+import MaccerCore
 
 /// A one-use, process-owned authorization for the selected physical interfaces
 /// and the exact saved rules. The root helper verifies the POSIX lock owner's
@@ -12,18 +13,22 @@ final class HIDSessionPermit {
     /// The broker consumes this snapshot, so its rules match the permit digest.
     let rulesData: Data
     let rulesDigest: String
+    let scopeData: Data
+    let scopeDigest: String
     private let url: URL
     private let stateLock = NSLock()
     private var descriptor: Int32 = -1
     private var issuedRecord = Data()
+    private var issuedAtWallSeconds: UInt64 = 0
     private var expiresAt: UInt64 = 0
     private var authorizedDevice: dev_t = 0
     private var authorizedInode: ino_t = 0
     private var authorizedAuditSession: au_asid_t = 0
 
-    init(registryIDs: [UInt64], rulesURL: URL) throws {
+    init(registryIDs: [UInt64], rulesURL: URL, scope: ApplicationScope? = nil) throws {
         guard (1...4).contains(registryIDs.count), registryIDs.allSatisfy({ $0 != 0 }),
-              Set(registryIDs).count == registryIDs.count else { throw CocoaError(.fileWriteInvalidFileName) }
+              Set(registryIDs).count == registryIDs.count,
+              let scope else { throw CocoaError(.fileWriteInvalidFileName) }
 
         var audit = auditinfo_addr()
         let session = CGSessionCopyCurrentDictionary() as NSDictionary?
@@ -38,15 +43,20 @@ final class HIDSessionPermit {
         let path = rulesURL.path
         rulesData = try Self.readRules(at: path)
         rulesDigest = Self.digest(rulesData)
+        scopeData = try HIDScopeSnapshot.encode(scope)
+        scopeDigest = Self.digest(scopeData)
         let deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW).addingReportingOverflow(120_000_000_000)
         guard !deadline.overflow, deadline.partialValue > 0 else { throw CocoaError(.fileWriteUnknown) }
         expiresAt = deadline.partialValue
         authorizedAuditSession = audit.ai_asid
         let ids = registryIDs.sorted().map(String.init).joined(separator: ",")
         let pathDigest = Self.digest(Data(path.utf8))
-        // The first byte is changed to '1' by the helper when it claims the
-        // permit. Every other field is immutable and checked in the helper.
-        let record = "0|maccer-hid-v2|\(getuid())|\(getpid())|\(audit.ai_asid)|\(deadline.partialValue)|\(ids)|\(pathDigest)|\(rulesDigest)\n"
+        issuedAtWallSeconds = UInt64(Date().timeIntervalSince1970)
+        // Only the first byte and the ten zero digits at the end may change.
+        // The helper writes its own kernel PID before committing the claim.
+        // Keeping the PID field fixed-width makes both writes bounded pwrite
+        // operations on the existing inode, with no replacement or truncate.
+        let record = "0|maccer-hid-v3|\(getuid())|\(getpid())|\(audit.ai_asid)|\(deadline.partialValue)|\(ids)|\(pathDigest)|\(rulesDigest)|\(scopeDigest)|0000000000\n"
 
         token = UUID().uuidString.lowercased()
         url = HIDBackendLock.url.deletingLastPathComponent().appendingPathComponent("hid-session-" + token + ".lock")
@@ -101,21 +111,22 @@ final class HIDSessionPermit {
         return data
     }
 
-    /// Becomes true only after the helper has atomically claimed the original
-    /// permit. Read its retained FD; opening the token path again would allow
-    /// path replacement and would race against revocation.
-    var isClaimed: Bool {
+    /// The verified, live privileged helper for this *exact* one-use claim.
+    /// Compare this PID with the kernel LOCAL_PEERPID from each broker socket
+    /// before accepting a request. Returning nil fails closed on expiry,
+    /// process exit, PID reuse, session changes or file tampering.
+    var claimedHelperPID: pid_t? {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard descriptor >= 0, issuedRecord.count > 1,
-              clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < expiresAt else { return false }
+              clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < expiresAt else { return nil }
         var currentAudit = auditinfo_addr()
         guard getaudit_addr(&currentAudit, Int32(MemoryLayout<auditinfo_addr>.size)) == 0,
-              currentAudit.ai_asid == authorizedAuditSession else { return false }
+              currentAudit.ai_asid == authorizedAuditSession else { return nil }
         let session = CGSessionCopyCurrentDictionary() as NSDictionary?
         guard (session?["kCGSSessionUserIDKey"] as? NSNumber)?.uint32Value == getuid(),
               (session?["kCGSSessionOnConsoleKey"] as? Bool) == true,
-              (session?["kCGSessionLoginDoneKey"] as? Bool) == true else { return false }
+              (session?["kCGSessionLoginDoneKey"] as? Bool) == true else { return nil }
 
         var file = stat(), named = stat()
         guard fstat(descriptor, &file) == 0, lstat(url.path, &named) == 0,
@@ -123,11 +134,54 @@ final class HIDSessionPermit {
               named.st_dev == authorizedDevice, named.st_ino == authorizedInode,
               file.st_uid == getuid(), file.st_nlink == 1,
               file.st_mode & S_IFMT == S_IFREG, (file.st_mode & 0o777) == 0o600,
-              file.st_size == issuedRecord.count else { return false }
+              file.st_size == issuedRecord.count else { return nil }
         var observed = [UInt8](repeating: 0, count: issuedRecord.count)
         let count = observed.withUnsafeMutableBytes { Darwin.pread(descriptor, $0.baseAddress, $0.count, 0) }
-        return count == issuedRecord.count && observed[0] == UInt8(ascii: "1") &&
-            observed.dropFirst().elementsEqual(issuedRecord.dropFirst())
+        guard count == issuedRecord.count, observed[0] == UInt8(ascii: "1"),
+              issuedRecord.last == UInt8(ascii: "\n"),
+              observed.last == UInt8(ascii: "\n"),
+              observed.dropFirst().dropLast(11).elementsEqual(issuedRecord.dropFirst().dropLast(11)),
+              observed.count >= 12 else { return nil }
+        let pidDigits = observed.dropFirst(observed.count - 11).prefix(10)
+        guard pidDigits.allSatisfy({ (48...57).contains($0) }),
+              let parsed = Int32(String(decoding: pidDigits, as: UTF8.self)), parsed > 0 else { return nil }
+
+        // Cross-UID BSD process information may be denied to the GUI app.
+        // When available, verify it; the broker independently requires the
+        // kernel-authenticated root UID, claimed PID and peer audit token.
+        var process = proc_bsdinfo()
+        let metadataSize = proc_pidinfo(parsed, PROC_PIDTBSDINFO, 0, &process,
+                                        Int32(MemoryLayout<proc_bsdinfo>.size))
+        if metadataSize == MemoryLayout<proc_bsdinfo>.size {
+            guard process.pbi_pid == UInt32(parsed), process.pbi_uid == 0,
+                  process.pbi_start_tvsec >= issuedAtWallSeconds,
+                  process.pbi_start_tvsec <= UInt64(Date().timeIntervalSince1970) else { return nil }
+        }
+        // Darwin's PROC_PIDPATHINFO_MAXSIZE macro is not imported into Swift.
+        var processPath = [CChar](repeating: 0, count: 4096)
+        guard proc_pidpath(parsed, &processPath, UInt32(processPath.count)) > 0 else { return nil }
+        let expected = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/MaccerHIDPilot")
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let actual = URL(fileURLWithPath: String(cString: processPath))
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        guard actual == expected else { return nil }
+        return parsed
+    }
+
+    var isClaimed: Bool { claimedHelperPID != nil }
+
+    /// Recovery-only signal. Unlike claimedHelperPID this deliberately does
+    /// not require a live process: a failed/exited helper may have consumed
+    /// the authorization between two app polling ticks. Never use this to
+    /// authorize an action; native recovery still requires a free lease.
+    var wasClaimed: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard descriptor >= 0, issuedRecord.count >= 12 else { return false }
+        var bytes = [UInt8](repeating: 0, count: issuedRecord.count)
+        let count = bytes.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, $0.count, 0) }
+        return count == issuedRecord.count && bytes[0] == UInt8(ascii: "1") &&
+            bytes.dropFirst().dropLast(11).elementsEqual(issuedRecord.dropFirst().dropLast(11)) &&
+            bytes.last == UInt8(ascii: "\n")
     }
 
     func revoke() {

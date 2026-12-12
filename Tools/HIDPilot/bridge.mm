@@ -40,14 +40,74 @@ volatile std::sig_atomic_t interrupted = 0;
 service::client *active = nullptr;
 void *callback_context = nullptr;
 MaccerHIDInput callback = nullptr;
+MaccerHIDMotionNeedsContext motion_context_needed = nullptr;
 bool in_callback = false;
 bool posted_fn = false;
+
+// The pinned SDK accepts async_post_report into an internal dispatcher queue
+// and deliberately discards per-report errors; it offers no public backlog,
+// acknowledgement or flush operation. Never enqueue input without a finite
+// bound. On overload the whole preview fails closed and releases the physical
+// devices. This is a submission bound, not an assertion of HID delivery.
+struct ReportBudget {
+    static constexpr size_t max_total = 24000;
+    static constexpr size_t max_window = 256;
+    size_t total = 0;
+    size_t window = 0;
+    std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+
+    bool reserve(size_t amount) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - began >= std::chrono::milliseconds(100)) { began = now; window = 0; }
+        if (amount == 0 || amount > max_window - window || amount > max_total - total) {
+            lost = true;
+            return false;
+        }
+        window += amount;
+        total += amount;
+        return true;
+    }
+};
+ReportBudget report_budget;
 
 bool protected_foreground(NSString *bundle) {
     return !bundle.length || [@[@"com.websterwh.maccer", @"com.apple.systempreferences", @"com.apple.SecurityAgent",
              @"com.apple.loginwindow", @"com.apple.CoreServicesUIAgent",
              @"com.apple.UserNotificationCenter"] containsObject:bundle];
 }
+
+// Every event which can make or change a remapping decision checks the
+// foreground application live. Only plain X/Y motion without any synthetic
+// held state uses the previous context until the next 50ms tick.
+struct ForegroundContext {
+    pid_t pid = -1;
+    NSString *__strong identifier = nil;
+    NSString *__strong path = nil;
+    bool read(NSString **bundle, NSString **bundle_path, bool refresh = false, bool allow_cached = false) {
+        if (allow_cached && pid > 0 && identifier.length) {
+            *bundle = identifier;
+            *bundle_path = path;
+            return true;
+        }
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        NSString *current = app.bundleIdentifier;
+        if (protected_foreground(current) || app.processIdentifier <= 0) {
+            pid = -1;
+            identifier = nil;
+            path = nil;
+            return false;
+        }
+        if (refresh || pid != app.processIdentifier || ![current isEqualToString:identifier]) {
+            pid = app.processIdentifier;
+            identifier = [current copy];
+            path = [app.bundleURL.path copy];
+        }
+        *bundle = identifier;
+        *bundle_path = path;
+        return true;
+    }
+};
+ForegroundContext foreground;
 
 struct Device {
     uint64_t id;
@@ -135,7 +195,7 @@ int32_t route_for(IOHIDElementRef e) {
 }
 bool supported_interface(IOHIDDeviceRef device, bool *pointing = nullptr, bool *keyboard_present = nullptr);
 
-IOHIDDeviceRef find_device(uint64_t wanted, bool list) {
+IOHIDDeviceRef find_device(uint64_t wanted, bool list, std::set<uint64_t> *inventory = nullptr) {
     IOHIDManagerRef manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!manager) return nullptr;
     NSDictionary *match = @{ @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop),
@@ -152,6 +212,7 @@ IOHIDDeviceRef find_device(uint64_t wanted, bool list) {
             IOHIDDeviceRef device = (__bridge IOHIDDeviceRef)object;
             if (!eligible(device)) continue;
             uint64_t id = registry_id(device);
+            if (inventory) inventory->insert(id);
             if (list) {
                 if (!supported_interface(device)) continue;
                 CFTypeRef product = IOHIDDeviceGetProperty(device, CFSTR("Product"));
@@ -230,6 +291,10 @@ bool gui_console_authorized() {
 }
 struct BackendLease {
     int fd = -1;
+    uid_t owner = 0;
+    dev_t device = 0;
+    ino_t inode = 0;
+    std::string path;
     bool acquire() {
         uid_t uid = 0;
         CFStringRef user = SCDynamicStoreCopyConsoleUser(nullptr, &uid, nullptr);
@@ -238,15 +303,28 @@ struct BackendLease {
         if (uid == 0) return false;
         auto *account = getpwuid(uid);
         if (!account || !account->pw_dir) return false;
-        const auto path = std::string(account->pw_dir) + "/Library/Application Support/Maccer/backend.lock";
+        path = std::string(account->pw_dir) + "/Library/Application Support/Maccer/backend.lock";
         fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) return false;
-        struct stat info {};
+        struct stat info {}, named {};
         if (fstat(fd, &info) != 0 || info.st_uid != uid || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+            (info.st_mode & 0777) != 0600 || lstat(path.c_str(), &named) != 0 ||
+            named.st_dev != info.st_dev || named.st_ino != info.st_ino ||
             flock(fd, LOCK_EX | LOCK_NB) != 0) {
             close(fd); fd = -1; return false;
         }
-        return true;
+        owner = uid;
+        device = info.st_dev;
+        inode = info.st_ino;
+        return valid();
+    }
+    bool valid() const {
+        if (fd < 0) return false;
+        struct stat info {}, named {};
+        return fstat(fd, &info) == 0 && lstat(path.c_str(), &named) == 0 &&
+            S_ISREG(info.st_mode) && info.st_uid == owner && info.st_nlink == 1 &&
+            (info.st_mode & 0777) == 0600 && info.st_dev == device &&
+            info.st_ino == inode && named.st_dev == device && named.st_ino == inode;
     }
     ~BackendLease() { if (fd >= 0) close(fd); }
 };
@@ -268,13 +346,32 @@ bool sha256_hex(const std::string &value) {
     return true;
 }
 
+bool bundled_app_process(pid_t app_pid) {
+    // The root helper and GUI app must be members of the same installed
+    // bundle. A user process cannot stand in for Maccer merely by holding a
+    // POSIX file lock and claiming its own PID in the permit record.
+    char helper_path[PROC_PIDPATHINFO_MAXSIZE] {};
+    char application_path[PROC_PIDPATHINFO_MAXSIZE] {};
+    if (proc_pidpath(getpid(), helper_path, sizeof(helper_path)) <= 0 ||
+        proc_pidpath(app_pid, application_path, sizeof(application_path)) <= 0) return false;
+    const std::filesystem::path helper(helper_path);
+    if (helper.filename() != "MaccerHIDPilot" ||
+        helper.parent_path().filename() != "Helpers" ||
+        helper.parent_path().parent_path().filename() != "Contents") return false;
+    const auto expected = helper.parent_path().parent_path() / "MacOS" / "Maccer";
+    std::error_code error;
+    return std::filesystem::equivalent(expected, application_path, error) && !error;
+}
+
 // The app locks the entire permit with a POSIX record lock, which identifies
 // its owning PID via F_GETLK. A token file locked by another user process is
 // insufficient. The separate flock serializes the helper's one-time claim.
 struct SessionPermit {
     int fd = -1;
+    uid_t owner_uid = 0;
     pid_t app_pid = -1;
     uint64_t expiry = 0;
+    pid_t helper_pid = -1;
     au_asid_t audit_session = -1;
     dev_t device = 0;
     ino_t inode = 0;
@@ -292,6 +389,8 @@ struct SessionPermit {
         if (fd < 0 || !owner_lock_valid()) return false;
         struct stat info {}, named {};
         if (fstat(fd, &info) != 0 || lstat(path.c_str(), &named) != 0 ||
+            info.st_uid != owner_uid || !S_ISREG(info.st_mode) ||
+            (info.st_mode & 0777) != 0600 ||
             info.st_dev != device || info.st_ino != inode || info.st_nlink != 1 ||
             named.st_dev != device || named.st_ino != inode ||
             info.st_size != static_cast<off_t>(claimed_record.size())) return false;
@@ -302,9 +401,29 @@ struct SessionPermit {
         const auto now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         return now != 0 && now < expiry;
     }
+    bool claim() {
+        // Claim after backend exclusivity, before device/driver preflight,
+        // so a failed attempt is consumed and the app can recover promptly.
+        // No input can be seized by a helper that has not committed its own
+        // PID to the original session permit inode.
+        if (fd < 0 || helper_pid > 0 || claimed_record.empty() ||
+            claimed_record[0] != '0' || !valid()) return false;
+        helper_pid = getpid();
+        if (helper_pid <= 0) return false;
+        char digits[11] {};
+        if (std::snprintf(digits, sizeof(digits), "%010d", helper_pid) != 10) return false;
+        const auto pid_offset = static_cast<off_t>(claimed_record.size() - 11);
+        if (pwrite(fd, digits, 10, pid_offset) != 10) return false;
+        claimed_record.replace(claimed_record.size() - 11, 10, digits);
+        if (!owner_lock_valid()) return false;
+        const char consumed = '1';
+        if (pwrite(fd, &consumed, 1, 0) != 1) return false;
+        claimed_record[0] = consumed;
+        return valid();
+    }
     bool open_for(const char *token, const uint64_t *wanted, size_t count,
                   const char *rules_path_digest, const char *rules_data_digest,
-                  bool consume = true) {
+                  const char *scope_digest) {
         if (!token || std::strlen(token) != 36) return false;
         for (size_t i=0; i<36; ++i) {
             const char c = token[i];
@@ -312,13 +431,15 @@ struct SessionPermit {
             if (dash ? c != '-' : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
         }
         if (!wanted || count == 0 || count > 4 || !rules_path_digest || !rules_data_digest ||
-            !sha256_hex(rules_path_digest) || !sha256_hex(rules_data_digest)) return false;
+            !scope_digest || !sha256_hex(rules_path_digest) || !sha256_hex(rules_data_digest) ||
+            !sha256_hex(scope_digest)) return false;
         uid_t uid = 0;
         CFStringRef user = SCDynamicStoreCopyConsoleUser(nullptr, &uid, nullptr);
         if (!user) return false;
         CFRelease(user);
         auto *account = uid ? getpwuid(uid) : nullptr;
         if (!account || !account->pw_dir) return false;
+        owner_uid = uid;
         path = std::string(account->pw_dir) + "/Library/Application Support/Maccer/hid-session-" + token + ".lock";
         fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd < 0) return false;
@@ -342,9 +463,10 @@ struct SessionPermit {
                 previous = i + 1;
             }
         }
-        if (fields.size() != 9 || fields[0] != "0" || fields[1] != "maccer-hid-v2" ||
-            !sha256_hex(fields[7]) || !sha256_hex(fields[8]) ||
-            fields[7] != rules_path_digest || fields[8] != rules_data_digest) return false;
+        if (fields.size() != 11 || fields[0] != "0" || fields[1] != "maccer-hid-v3" ||
+            !sha256_hex(fields[7]) || !sha256_hex(fields[8]) || !sha256_hex(fields[9]) ||
+            fields[7] != rules_path_digest || fields[8] != rules_data_digest ||
+            fields[9] != scope_digest || fields[10] != "0000000000") return false;
         uint64_t claimed_uid = 0, claimed_pid = 0, claimed_session = 0;
         if (!decimal_number(fields[2], claimed_uid) || claimed_uid != uid ||
             !decimal_number(fields[3], claimed_pid) || claimed_pid == 0 || claimed_pid > INT32_MAX ||
@@ -363,19 +485,12 @@ struct SessionPermit {
         if (ids != fields[6] || !owner_lock_valid()) return false;
         struct proc_bsdinfo process {};
         if (proc_pidinfo(app_pid, PROC_PIDTBSDINFO, 0, &process, sizeof(process)) != sizeof(process) ||
-            process.pbi_uid != uid) return false;
+            process.pbi_uid != uid || !bundled_app_process(app_pid)) return false;
         auditinfo_addr_t audit {};
         if (getaudit_addr(&audit, sizeof(audit)) != 0 || audit.ai_asid != audit_session) return false;
-        // An inspection only authenticates the live app PID. Claiming is
-        // delayed until run(), so a failed broker connection cannot expend
-        // the single-use permit. Both paths check the exact original record.
+        // Inspection authenticates the live app PID, without consuming a
+        // permit that may subsequently fail device/driver preflight.
         claimed_record = record + "\n";
-        if (consume) {
-            // Holding flock prevents another helper from racing this marker.
-            const char consumed = '1';
-            if (pwrite(fd, &consumed, 1, 0) != 1) return false;
-            claimed_record[0] = consumed;
-        }
         return valid();
     }
     ~SessionPermit() { if (fd >= 0) close(fd); }
@@ -430,14 +545,14 @@ void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef 
     if (!route || usage > 0xffff ||
         (route <= 4 ? (v != 0 && v != 1) : (v < -127 || v > 127))) { lost = true; return; }
     @autoreleasepool {
-        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
-        NSString *bundle = app.bundleIdentifier;
-        NSString *path = app.bundleURL.path;
+        NSString *bundle = nil, *path = nil;
         // In protected system UI, release all devices rather than relying on
         // a remapping decision made in an administrator process.
-        if (protected_foreground(bundle)) { lost = true; return; }
+        const bool plain_motion = (route == 5 || route == 6) && motion_context_needed &&
+            !motion_context_needed(callback_context);
+        if (!foreground.read(&bundle, &path, false, plain_motion)) { lost = true; return; }
         in_callback = true;
-        callback(callback_context, device->id, route, (uint16_t)usage, v, bundle.UTF8String, path.UTF8String, (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0);
+        callback(callback_context, device->id, route, (uint16_t)usage, v, bundle.UTF8String, path.UTF8String, (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0, foreground.pid);
         in_callback = false;
     }
 }
@@ -450,12 +565,12 @@ int maccer_hid_list(void) {
 
 int32_t maccer_hid_permit_owner_pid(const uint64_t *wanted, size_t count,
                                     const char *session_token, const char *rules_path_digest,
-                                    const char *rules_data_digest) {
+                                    const char *rules_data_digest, const char *scope_digest) {
     @autoreleasepool {
         if (geteuid() != 0 || !gui_console_authorized()) return 0;
         SessionPermit permit;
         return permit.open_for(session_token, wanted, count, rules_path_digest,
-                               rules_data_digest, false) ? permit.app_pid : 0;
+                               rules_data_digest, scope_digest) ? permit.app_pid : 0;
     }
 }
 
@@ -471,6 +586,8 @@ bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count, bool
         if (keys[i] < 4 || (keys[i] >= 224 && keys[i] <= 231)) { lost = true; return false; }
         report.keys.insert(keys[i]);
     }
+    const size_t submissions = 1 + (fn && !posted_fn ? 1 : 0) + (!fn && posted_fn ? 1 : 0);
+    if (!report_budget.reserve(submissions)) return false;
     // Fn is an Apple top-case HID usage, separate from the eight keyboard
     // modifier bits. Send presses before associated keys, and release held
     // keys before releasing Fn, preserving the intended chord boundaries.
@@ -496,6 +613,7 @@ bool maccer_hid_post_aux(int32_t route, const uint16_t *keys, size_t count) {
             if (!keys[i] || keys[i] > 768) { lost = true; return false; }
             report.keys.insert(keys[i]);
         }
+        if (!report_budget.reserve(1)) return false;
         active->async_post_report(report);
     } else if (route == 3) {
         reports::generic_desktop_input report;
@@ -503,12 +621,14 @@ bool maccer_hid_post_aux(int32_t route, const uint16_t *keys, size_t count) {
             if (keys[i] < 0x81 || keys[i] > 0x83) { lost = true; return false; }
             report.keys.insert(keys[i]);
         }
+        if (!report_budget.reserve(1)) return false;
         active->async_post_report(report);
     } else { lost = true; return false; }
     return true;
 }
 bool maccer_hid_post_pointer(uint32_t buttons, int8_t x, int8_t y, int8_t wheel, int8_t pan) {
     if (!in_callback || !active || !ready || !pointing_ready || failed || lost) { lost = true; return false; }
+    if (!report_budget.reserve(1)) return false;
     reports::pointing_input report;
     for (unsigned bit=0; bit<32; ++bit) if (buttons & (1u << bit)) report.buttons.insert(bit+1);
     report.x = static_cast<uint8_t>(x);
@@ -520,19 +640,24 @@ bool maccer_hid_post_pointer(uint32_t buttons, int8_t x, int8_t y, int8_t wheel,
 }
 
 int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_token,
-                   const char *rules_path_digest, const char *rules_data_digest,
-                   void *context, MaccerHIDInput input, MaccerHIDTick tick) {
+                   const char *rules_path_digest, const char *rules_data_digest, const char *scope_digest,
+                   void *context, MaccerHIDInput input, MaccerHIDTick tick, MaccerHIDMotionNeedsContext motion_needs_context) {
     @autoreleasepool {
         if (geteuid() != 0 || !gui_console_authorized()) {
             std::fprintf(stderr, "The preview requires explicit administrator approval in the active graphical session.\n");
             return 3;
         }
         SessionPermit permit;
-        if (!permit.open_for(session_token, wanted, count, rules_path_digest, rules_data_digest)) {
+        if (!permit.open_for(session_token, wanted, count, rules_path_digest, rules_data_digest, scope_digest)) {
             std::fprintf(stderr, "No live Maccer session authorization for these devices and rules.\n"); return 4;
         }
         BackendLease lease;
-        if (!wanted || count == 0 || count > 4 || !input || !tick || !lease.acquire() || other_remapper_active() || karabiner_core_present()) {
+        if (!wanted || count == 0 || count > 4 || !input || !tick || !motion_needs_context || !lease.acquire() ||
+            !lease.valid() || !permit.claim()) {
+            std::fprintf(stderr, "Could not claim exclusive authorization. No keyboard was seized.\n");
+            return 4;
+        }
+        if (other_remapper_active() || karabiner_core_present()) {
             std::fprintf(stderr, "Stop overlapping remappers first. No keyboard was seized.\n");
             return 4;
         }
@@ -554,12 +679,19 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             needs_keyboard |= keyboard;
         }
         if (!needs_keyboard) { std::fprintf(stderr, "Select at least one supported keyboard interface.\n"); return 5; }
+        std::set<uint64_t> initial_inventory;
+        find_device(0, false, &initial_inventory);
+        if (!std::includes(initial_inventory.begin(), initial_inventory.end(), unique.begin(), unique.end())) {
+            std::fprintf(stderr, "USB input inventory changed during authorization.\n");
+            return 5;
+        }
         // All selected interfaces have been resolved, but none opened yet.
         HardDeadline watchdog;
         lost = false; ready = false; pointing_ready = false; failed = false; interrupted = 0; posted_fn = false;
+        report_budget = ReportBudget{};
         std::signal(SIGINT, [](int){ interrupted = 1; });
         std::signal(SIGTERM, [](int){ interrupted = 1; });
-        callback_context = context; callback = input;
+        callback_context = context; callback = input; motion_context_needed = motion_needs_context;
         pqrs::dispatcher::extra::initialize_shared_dispatcher(pqrs::osx::autorelease_pool::execute_with_autorelease_pool);
         auto client = std::make_unique<service::client>();
         active = client.get();
@@ -572,6 +704,7 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         client->connect_failed.connect([&](const auto&) { failed = true; });
         client->closed.connect([&] { failed = true; });
         client->error_occurred.connect([&](const auto&) { failed = true; });
+        client->warning_reported.connect([&](const std::string&) { failed = true; });
         client->driver_version_mismatched.connect([&](bool mismatch) { if (mismatch) failed = true; });
         client->virtual_hid_keyboard_ready.connect([&](bool value) { if (!value && ready) lost = true; ready = value; });
         client->virtual_hid_pointing_ready.connect([&](bool value) { if (!value && pointing_ready) lost = true; pointing_ready = value; });
@@ -590,9 +723,11 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             IOHIDDeviceClose(d->ref, kIOHIDOptionsTypeNone);
             all_ready = released && ready && !failed && !lost && !interrupted;
         }
-        if (all_ready && (!permit.valid() || other_remapper_active() || karabiner_core_present())) all_ready = false;
+        if (all_ready && (!permit.valid() || !lease.valid() || !gui_console_authorized() ||
+                          other_remapper_active() || karabiner_core_present())) all_ready = false;
         for (auto &d : devices) {
-            if (!all_ready || !ready || failed || lost || interrupted || !permit.valid()) { all_ready = false; break; }
+            if (!all_ready || !ready || failed || lost || interrupted ||
+                !permit.valid() || !lease.valid()) { all_ready = false; break; }
             if (IOHIDDeviceOpen(d->ref, kIOHIDOptionsTypeSeizeDevice) != kIOReturnSuccess) { all_ready = false; break; }
             d->seized = true;
             if (!no_keys_down(d->ref)) { all_ready = false; break; }
@@ -609,29 +744,30 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             while (!interrupted && !failed && !lost && ready && std::chrono::steady_clock::now() < deadline) {
                 if (std::chrono::steady_clock::now() >= next_check) {
                     // Detect newly competing engines and session changes.
-                    if (!permit.valid() || !gui_console_authorized() || karabiner_core_present() || other_remapper_active()) {
+                    std::set<uint64_t> inventory;
+                    find_device(0, false, &inventory);
+                    if (!permit.valid() || !lease.valid() || !gui_console_authorized() ||
+                        karabiner_core_present() || other_remapper_active() || inventory != initial_inventory) {
                         lost = true;
                         break;
                     }
                     next_check = std::chrono::steady_clock::now() + std::chrono::seconds(1);
                 }
-                if (!permit.valid()) { lost = true; break; }
+                if (!permit.valid() || !lease.valid()) { lost = true; break; }
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
-                if (interrupted || failed || lost || !ready || !permit.valid()) break;
+                if (interrupted || failed || lost || !ready || !permit.valid() || !lease.valid()) break;
                 if (std::chrono::steady_clock::now() < next_tick) continue;
                 next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
                 // Re-evaluate the foreground window on each tick. A stale
                 // cached app could authorize deferred actions after an app
                 // switch or while protected system UI is in focus.
                 @autoreleasepool {
-                    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
-                    NSString *bundle = app.bundleIdentifier;
-                    if (protected_foreground(bundle)) { lost = true; }
+                    NSString *bundle = nil, *path = nil;
+                    if (!foreground.read(&bundle, &path, true)) { lost = true; }
                     else {
-                        NSString *path = app.bundleURL.path;
                         in_callback = true;
                         tick(context, bundle.UTF8String, path.UTF8String,
-                             (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0);
+                             (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0, foreground.pid);
                         in_callback = false;
                     }
                 }
@@ -643,18 +779,31 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         // cannot prevent recovery of physical input.
         for (auto &d : devices) d->release();
         devices.clear();
-        if (ready && !failed) {
-            // Explicitly neutralize the Apple Fn usage on every shutdown,
-            // including aborts, before resetting and terminating the device.
-            reports::apple_vendor_top_case_input neutral_fn;
-            client->async_post_report(neutral_fn);
+        if (ready || pointing_ready) {
+            // Explicitly neutralize every report family, including buttons,
+            // consumer/system controls, Fn and regular keys, on all exits.
+            // Follow with the SDK's reset/terminate requests in FIFO order.
+            // The SDK does not expose confirmation that a report reached the
+            // driver; physical input was already released unconditionally.
+            if (pointing_ready) {
+                client->async_post_report(reports::pointing_input{});
+                client->async_virtual_hid_pointing_reset();
+                client->async_virtual_hid_pointing_terminate();
+            }
+            if (ready) {
+                client->async_post_report(reports::keyboard_input{});
+                client->async_post_report(reports::consumer_input{});
+                client->async_post_report(reports::generic_desktop_input{});
+                client->async_post_report(reports::apple_vendor_top_case_input{});
+                client->async_virtual_hid_keyboard_reset();
+                client->async_virtual_hid_keyboard_terminate();
+            }
             posted_fn = false;
-            if (needs_pointing && pointing_ready) { client->async_virtual_hid_pointing_reset(); client->async_virtual_hid_pointing_terminate(); }
-            client->async_virtual_hid_keyboard_reset();
-            client->async_virtual_hid_keyboard_terminate();
+            // Bounded best-effort dispatcher/socket drain, never an indefinite
+            // wait while physical keyboards remain unavailable.
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
         }
-        active = nullptr; callback = nullptr; callback_context = nullptr;
+        active = nullptr; callback = nullptr; callback_context = nullptr; motion_context_needed = nullptr;
         client.reset();
         pqrs::dispatcher::extra::terminate_shared_dispatcher();
         if (result == 6) std::fprintf(stderr, "Preview did not start; all selected interfaces released.\n");

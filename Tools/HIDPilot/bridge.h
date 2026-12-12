@@ -5,10 +5,11 @@ extern "C" {
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
-typedef void (*MaccerHIDInput)(void *, uint64_t device, int32_t route, uint16_t usage, int64_t value, const char *bundle, const char *path, bool caps_lock);
+typedef void (*MaccerHIDInput)(void *, uint64_t device, int32_t route, uint16_t usage, int64_t value, const char *bundle, const char *path, bool caps_lock, int32_t pid);
 // Called at a bounded cadence without physical input, while posting is
 // permitted, so the Swift engine can expire deferred modifier ownership.
-typedef void (*MaccerHIDTick)(void *, const char *bundle, const char *path, bool caps_lock);
+typedef void (*MaccerHIDTick)(void *, const char *bundle, const char *path, bool caps_lock, int32_t pid);
+typedef bool (*MaccerHIDMotionNeedsContext)(void *);
 // Shared descriptor policy implemented by the Swift core.
 int32_t maccer_hid_classify(uint32_t page, uint32_t usage, bool relative, int64_t minimum, int64_t maximum);
 // Enumeration never registers an input callback or seizes a device.
@@ -18,11 +19,11 @@ int maccer_hid_list(void);
 // It does not claim the one-use permit or touch any HID input device.
 int32_t maccer_hid_permit_owner_pid(const uint64_t *registry_ids, size_t count,
                                     const char *session_token, const char *rules_path_digest,
-                                    const char *rules_data_digest);
+                                    const char *rules_data_digest, const char *scope_digest);
 // One or more explicitly selected external USB keyboard interfaces; bounded duration.
 int maccer_hid_run(const uint64_t *registry_ids, size_t count, const char *session_token,
-                   const char *rules_path_digest, const char *rules_data_digest,
-                   void *context, MaccerHIDInput input, MaccerHIDTick tick);
+                   const char *rules_path_digest, const char *rules_data_digest, const char *scope_digest,
+                   void *context, MaccerHIDInput input, MaccerHIDTick tick, MaccerHIDMotionNeedsContext motion_needs_context);
 // Only used synchronously inside the selected device callback.
 void maccer_hid_abort(void);
 bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count, bool fn);

@@ -453,7 +453,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let lease = HIDBackendLock()
         let available = lease.acquire()
         lease.release()
-        let restore = recovery.shouldRestoreNative(leaseAvailable: available, now: ProcessInfo.processInfo.systemUptime)
+        let restore = recovery.shouldRestoreNative(leaseAvailable: available, now: ProcessInfo.processInfo.systemUptime,
+                                                   attempted: sessionPermit?.wasClaimed == true,
+                                                   authorizationEnded: sessionPermit == nil)
         previewRecovery = recovery
         if restore { endIndependentPreview() }
     }
@@ -491,7 +493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Independent HID — supervised preview"
-        alert.informativeText = "Select up to four supported external USB keyboard/pointer interfaces, including at least one keyboard. Leave separate working keyboard and pointer recovery inputs unselected. Stop Karabiner Core-Service first. The preview lasts at most 15 seconds. Supported configured application and shell actions run only in your normal Maccer user session; focus-dependent file actions remain unavailable. Maccer copies an administrator command but will not run it. Native remapping resumes when the helper exits or the authorization window expires."
+        alert.informativeText = "Select up to four supported external USB keyboard/pointer interfaces, including at least one keyboard. Leave separate working keyboard and pointer recovery inputs unselected. Stop Karabiner Core-Service first. The preview lasts at most 15 seconds. Supported configured application and shell actions run only in your normal Maccer user session; Permanent Finder deletion requires matching fresh Finder and Accessibility selections and existing Automation permission; otherwise it is refused. Maccer copies an administrator command but will not run it. Native remapping resumes when the helper exits or the authorization window expires."
         let choices = NSStackView()
         choices.orientation = .vertical
         choices.alignment = .leading
@@ -516,7 +518,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        guard let permit = try? HIDSessionPermit(registryIDs: selected, rulesURL: rules) else {
+        guard let permit = try? HIDSessionPermit(registryIDs: selected, rulesURL: rules, scope: tap.scope) else {
             showHIDNotice("Could not authorize a hardware session", "Native remapping is unchanged.")
             return
         }
@@ -531,7 +533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tap.stop()
         checkPermissions()
         beginPreviewRecovery()
-        let command = "/usr/bin/sudo " + quote(helper.path) + " --pilot " + selected.map(String.init).joined(separator: ",") + " " + quote(rules.path) + " " + quote(permit.token)
+        let command = "/usr/bin/sudo " + quote(helper.path) + " --pilot " + selected.map(String.init).joined(separator: ",") + " " + quote(rules.path) + " " + quote(permit.token) + " " + quote(permit.scopeData.base64EncodedString())
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(command, forType: .string)
         showHIDNotice("Preview command copied", "Paste the command in Terminal and approve it yourself within two minutes. Do not test with real credentials. Native remapping will recover automatically after the helper exits, or if no helper starts. You can also end the preview in the menu.")

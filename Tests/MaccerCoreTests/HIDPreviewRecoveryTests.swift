@@ -21,4 +21,12 @@ final class HIDPreviewRecoveryTests: XCTestCase {
         XCTAssertFalse(state.shouldRestoreNative(leaseAvailable: false, now: 10))
         XCTAssertTrue(state.shouldRestoreNative(leaseAvailable: true, now: 11))
     }
+
+    func testFastFailedAttemptAndRevocationWaitOnlyForExclusiveRelease() {
+        var state = HIDPreviewRecovery(now: 10)
+        XCTAssertTrue(state.shouldRestoreNative(leaseAvailable: true, now: 10.1, attempted: true))
+        state = HIDPreviewRecovery(now: 10)
+        XCTAssertFalse(state.shouldRestoreNative(leaseAvailable: false, now: 11, authorizationEnded: true))
+        XCTAssertTrue(state.shouldRestoreNative(leaseAvailable: true, now: 11.1, authorizationEnded: true))
+    }
 }

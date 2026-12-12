@@ -254,15 +254,24 @@ final class EventTap {
     private func match(_ input: Stroke, app: NSRunningApplication?) -> RemapRule? {
         let key = Stroke(kind: input.kind, code: input.code)
         guard let candidates = index[key] else { return nil }
+        // The running app is refreshed for every matching physical event.
+        // Resolve its path at most once and only if a matching rule uses it.
+        let bundle = app?.bundleIdentifier ?? ""
+        let needsPath = candidates.contains { $0.rule.matches(input) && $0.rule.conditions.contains { !$0.paths.isEmpty } }
+        let path = needsPath ? (app?.bundleURL?.path ?? "") : ""
         var cache: [String: String] = [:]
-        return candidates.first { c in
-            c.matches(input, bundle: app?.bundleIdentifier ?? "", path: app?.bundleURL?.path ?? "") { name in
+        for c in candidates where c.rule.matches(input) {
+            // An unavailable path cannot authorize a path-unless rule or
+            // expose a lower-priority action.
+            if path.isEmpty && c.rule.conditions.contains(where: { !$0.paths.isEmpty }) { return nil }
+            if c.matches(input, bundle: bundle, path: path, variable: { name in
                 if let value = cache[name] { return value }
                 let value = self.variable(name, app: app)
                 cache[name] = value
                 return value
-            }
-        }?.rule
+            }) { return c.rule }
+        }
+        return nil
     }
 
     private func makeEvent(_ stroke: Stroke, phase: Phase, original: CGEvent) -> CGEvent? {
