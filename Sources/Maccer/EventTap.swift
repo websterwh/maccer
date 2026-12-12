@@ -37,13 +37,69 @@ final class EventTap {
     private var source: CFRunLoopSource?
     private var remapper = ClickRemapper()
     private var physicalFnDown = false
+    private var authorizedThisCallback = false
+    private var callbackActive = false
     private var held: [Stroke: Held] = [:]
     private var taps: [UInt16: (rule: RemapRule, start: TimeInterval, pending: CGEvent?)] = [:]
     private let marker = Int64(0x4D4143434552)
     private let syntheticSource = CGEventSource(stateID: .privateState)
+    // Enable with MACCER_TAP_PROFILE=1 for aggregate, event-free timing in the
+    // unified log. No per-key, application, rule, or focused-element data is kept.
+    // Measurements are collected on the callback thread and logged by a timer.
+    private let timingEnabled = ProcessInfo.processInfo.environment["MACCER_TAP_PROFILE"] == "1"
+    private var timingTimer: Timer?
+    private var activeProfileCallbacks = 0
+    private enum TimingPhase: String, CaseIterable {
+        case callback, secureInput, authorization, accessibilityTrust, listenPermission, postPermission
+        case foreground, matching, focus, delivery, posting, actions
+    }
+    private struct TimingStats {
+        var count: UInt64 = 0
+        var total: UInt64 = 0
+        var peak: UInt64 = 0
+        var overBudget: UInt64 = 0
+
+        mutating func record(_ nanos: UInt64) {
+            count += 1
+            total += nanos
+            peak = max(peak, nanos)
+            if nanos > 80_000_000 { overBudget += 1 }
+        }
+    }
+    private var timing: [TimingPhase: TimingStats] = [:]
     private struct Held {
         let output: Stroke?
         let repeats: Bool
+    }
+
+    @inline(__always)
+    private func timed<T>(_ phase: TimingPhase, _ body: () -> T) -> T {
+        guard timingEnabled else { return body() }
+        let started = DispatchTime.now().uptimeNanoseconds
+        let value = body()
+        note(phase, since: started)
+        return value
+    }
+
+    private func note(_ phase: TimingPhase, since started: UInt64) {
+        let ended = DispatchTime.now().uptimeNanoseconds
+        guard ended >= started else { return }
+        timing[phase, default: TimingStats()].record(ended - started)
+    }
+
+    private func reportTimings() {
+        // AX IPC can spin a nested run loop. Never format or log while an
+        // input callback is on the stack, even if its timer fires.
+        guard activeProfileCallbacks == 0, !timing.isEmpty else { return }
+        let summary = TimingPhase.allCases.compactMap { phase -> String? in
+            guard let stats = timing[phase], stats.count > 0 else { return nil }
+            let mean = Double(stats.total) / Double(stats.count) / 1_000_000
+            let peak = Double(stats.peak) / 1_000_000
+            return String(format: "%@ n=%llu avg=%.3fms max=%.3fms over80ms=%llu",
+                          phase.rawValue, stats.count, mean, peak, stats.overBudget)
+        }.joined(separator: "; ")
+        timing.removeAll(keepingCapacity: true)
+        NSLog("Maccer event-tap aggregate timing (phases may overlap): %@", summary)
     }
 
     var isRunning: Bool {
@@ -92,6 +148,13 @@ final class EventTap {
             return false
         }
         started = isRunning
+        if started && timingEnabled {
+            let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
+                self?.reportTimings()
+            }
+            timingTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
         return started
     }
 
@@ -126,13 +189,20 @@ final class EventTap {
     }
 
     func stop() {
+        let needsReset = port != nil || !held.isEmpty || !taps.isEmpty || remapper.isRemapping || !variables.isEmpty
+        timingTimer?.invalidate()
+        timingTimer = nil
+        if timingEnabled {
+            if activeProfileCallbacks == 0 { reportTimings() }
+            else { DispatchQueue.main.async { [weak self] in self?.reportTimings() } }
+        }
         if let port {
             CGEvent.tapEnable(tap: port, enable: false)
             CFMachPortInvalidate(port)
         }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         source = nil; port = nil
-        resetState()
+        if needsReset { resetState() }
         backendLock.release()
     }
 
@@ -168,15 +238,24 @@ final class EventTap {
     }
 
     private func authorizeConsumption(startedAt: TimeInterval) -> Bool {
-        if IsSecureEventInputEnabled() {
+        guard !interrupted, !suspending, port != nil else { return false }
+        if timed(.secureInput, { IsSecureEventInputEnabled() }) {
             suspendForProtectedInput()
             return false
         }
-        guard AXIsProcessTrusted(), CGPreflightListenEventAccess(), CGPreflightPostEventAccess(),
+        guard (authorizedThisCallback || timed(.authorization, {
+            timed(.accessibilityTrust) { AXIsProcessTrusted() } &&
+            timed(.listenPermission) { CGPreflightListenEventAccess() } &&
+            timed(.postPermission) { CGPreflightPostEventAccess() }
+        })),
+              !interrupted, !suspending, port != nil,
               InputSafety.withinCallbackBudget(elapsed: ProcessInfo.processInfo.systemUptime - startedAt) else {
             interrupt()
             return false
         }
+        // A single physical callback may replay a deferred modifier and then
+        // consume the new shortcut. Reuse this check only inside that callback.
+        authorizedThisCallback = true
         return true
     }
 
@@ -244,7 +323,7 @@ final class EventTap {
         switch name {
         case "accessibility.focused_ui_element.role_string":
             guard let app else { return "0" }
-            return FocusedElementRole.read(app: app) ?? "0"
+            return timed(.focus) { FocusedElementRole.read(app: app) ?? "0" }
         case "system.use_fkeys_as_standard_function_keys":
             return (UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.keyboard.fnState"] as? Bool ?? false) ? "1" : "0"
         default: return variables[name] ?? "0"
@@ -255,16 +334,18 @@ final class EventTap {
         let key = Stroke(kind: input.kind, code: input.code)
         guard let candidates = index[key] else { return nil }
         // The running app is refreshed for every matching physical event.
-        // Resolve its path at most once and only if a matching rule uses it.
+        // Resolve its path lazily on the first candidate that needs it, without
+        // scanning the full candidate list before evaluating priority.
         let bundle = app?.bundleIdentifier ?? ""
-        let needsPath = candidates.contains { $0.rule.matches(input) && $0.rule.conditions.contains { !$0.paths.isEmpty } }
-        let path = needsPath ? (app?.bundleURL?.path ?? "") : ""
+        var path: String?
         var cache: [String: String] = [:]
         for c in candidates where c.rule.matches(input) {
+            let needsPath = c.rule.conditions.contains { !$0.paths.isEmpty }
+            if needsPath && path == nil { path = app?.bundleURL?.path ?? "" }
             // An unavailable path cannot authorize a path-unless rule or
             // expose a lower-priority action.
-            if path.isEmpty && c.rule.conditions.contains(where: { !$0.paths.isEmpty }) { return nil }
-            if c.matches(input, bundle: bundle, path: path, variable: { name in
+            if needsPath && path == "" { return nil }
+            if c.matches(input, bundle: bundle, path: path ?? "", variable: { name in
                 if let value = cache[name] { return value }
                 let value = self.variable(name, app: app)
                 cache[name] = value
@@ -316,9 +397,11 @@ final class EventTap {
     /// Post at the callback's downstream position, so multi-action and
     /// modifier sequences cannot be intercepted again by this tap.
     private func emit(_ event: CGEvent, proxy: CGEventTapProxy?) {
-        event.setIntegerValueField(.eventSourceUserData, value: marker)
-        if let proxy { event.tapPostEvent(proxy) }
-        else { event.post(tap: .cgSessionEventTap) }
+        timed(.posting) {
+            event.setIntegerValueField(.eventSourceUserData, value: marker)
+            if let proxy { event.tapPostEvent(proxy) }
+            else { event.post(tap: .cgSessionEventTap) }
+        }
     }
 
     private func emitModifiers(from source: UInt64, to target: UInt64, proxy: CGEventTapProxy?) {
@@ -410,7 +493,9 @@ final class EventTap {
         if isDown {
             flushTaps(proxy)
             if enabled, !excludesRemapping(app),
-               let rule = match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app),
+               let rule = timed(.matching, {
+                   match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app)
+               }),
                !rule.alone.isEmpty {
                 guard authorizeConsumption(startedAt: startedAt) else { return event }
                 let pending = rule.actions.first?.lazy == true ? event.copy() : nil
@@ -427,7 +512,7 @@ final class EventTap {
                     if proxy != nil {
                         // For non-lazy taps the physical release must arrive first.
                         if candidate.pending == nil { emit(event, proxy: proxy) }
-                        execute(candidate.rule.alone, extra: 0, original: event, proxy: proxy)
+                        timed(.actions) { execute(candidate.rule.alone, extra: 0, original: event, proxy: proxy) }
                         return nil
                     }
                     DispatchQueue.main.async { [weak self] in
@@ -454,6 +539,25 @@ final class EventTap {
     }
 
     private func process(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy?) -> CGEvent? {
+        // Remote AX and system APIs can run a nested run loop. Never let a
+        // nested physical event mutate the outer callback's held state or
+        // reuse its permission proof. Let the event pass and stop the tap.
+        if callbackActive {
+            if event.getIntegerValueField(.eventSourceUserData) != marker { interrupt() }
+            return event
+        }
+        callbackActive = true
+        defer { callbackActive = false }
+        let callbackStart = timingEnabled ? DispatchTime.now().uptimeNanoseconds : 0
+        if timingEnabled { activeProfileCallbacks += 1 }
+        authorizedThisCallback = false
+        defer {
+            authorizedThisCallback = false
+            if timingEnabled {
+                note(.callback, since: callbackStart)
+                activeProfileCallbacks -= 1
+            }
+        }
         let startedAt = ProcessInfo.processInfo.systemUptime
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             // Do not repeatedly re-enable a tap the OS disabled. Let physical
@@ -464,14 +568,25 @@ final class EventTap {
         if interrupted || suspending { return event }
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
         // A protected field may prevent the matching key-up from arriving.
-        // Do not carry pending synthetic state across this transition.
-        if (!held.isEmpty || !taps.isEmpty || remapper.isRemapping) && !authorizeConsumption(startedAt: startedAt) { return event }
+        // Check Secure Input on every event while state is pending. Permission
+        // preflights are needed only before consuming/posting, rather than on
+        // unrelated keys while an independent remap is held.
+        if !held.isEmpty || !taps.isEmpty || remapper.isRemapping {
+            if timed(.secureInput, { IsSecureEventInputEnabled() }) {
+                suspendForProtectedInput()
+                return event
+            }
+            // A tap-alone can replay a deferred physical modifier when any
+            // unrelated event arrives, so authorize before flushing it.
+            if !taps.isEmpty && !authorizeConsumption(startedAt: startedAt) { return event }
+        }
         if type == .flagsChanged {
             if event.getIntegerValueField(.keyboardEventKeycode) == 63 {
                 physicalFnDown = event.flags.rawValue & Modifiers.fn != 0
             }
             if enabled && (!taps.isEmpty || index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
-                return handleModifier(event, app: NSWorkspace.shared.frontmostApplication, proxy: proxy, startedAt: startedAt)
+                let app = timed(.foreground) { NSWorkspace.shared.frontmostApplication }
+                return handleModifier(event, app: app, proxy: proxy, startedAt: startedAt)
             }
             return event
         }
@@ -483,7 +598,9 @@ final class EventTap {
             // A mouse-down starts a new gesture, not keyboard autorepeat.
             // Do not reuse stale click state if an earlier mouse-up was lost.
             if stroke.kind == "mouse" || event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-                if let stale = held.removeValue(forKey: key), CGPreflightPostEventAccess() {
+                if let stale = held[key] {
+                    guard authorizeConsumption(startedAt: startedAt) else { return event }
+                    held.removeValue(forKey: key)
                     releaseChangedOutput(input: key, item: stale, physicalFlags: logicalFlags(event))
                 }
             }
@@ -492,14 +609,16 @@ final class EventTap {
             }
         }
         if let prior = held[key] {
+            guard authorizeConsumption(startedAt: startedAt) else { return event }
             if phase == .up { held.removeValue(forKey: key) }
             if phase == .down && !prior.repeats { return nil }
             guard let output = prior.output else { return nil }
-            return deliver(output, input: stroke, phase: phase, event: event, proxy: proxy)
+            return timed(.delivery) { deliver(output, input: stroke, phase: phase, event: event, proxy: proxy) }
         }
 
         // Complete the existing click gesture even if scope changes mid-click.
         if stroke.kind == "mouse", stroke.code == 0, phase != .down {
+            if remapper.isRemapping && !authorizeConsumption(startedAt: startedAt) { return event }
             let p: ClickRemapper.Phase = phase == .up ? .up : .drag
             if remapper.shouldRemap(p, control: false, command: false, option: false, enabled: enabled, inScope: false) {
                 var output = stroke
@@ -512,18 +631,18 @@ final class EventTap {
         guard phase == .down, enabled else {
             return event
         }
-        let legacyClick = stroke.kind == "mouse" && stroke.code == 0 && stroke.modifiers & Modifiers.control != 0
+        let legacyClick = stroke.kind == "mouse" && stroke.code == 0 && stroke.modifiers & Modifiers.control != 0 && stroke.modifiers & (Modifiers.command | Modifiers.option) == 0
         // Ordinary clicks and non-matching keystrokes should not perform
         // foreground-app IPC or accessibility queries in the input callback.
         guard legacyClick || index[key]?.contains(where: { $0.rule.matches(stroke) }) == true else {
             return event
         }
-        let app = NSWorkspace.shared.frontmostApplication
+        let app = timed(.foreground) { NSWorkspace.shared.frontmostApplication }
         // Keep the editor and macOS permission/authorization UI usable.
         if excludesRemapping(app) {
             return event
         }
-        let matched = match(stroke, app: app)
+        let matched = timed(.matching) { match(stroke, app: app) }
         guard InputSafety.withinCallbackBudget(elapsed: ProcessInfo.processInfo.systemUptime - startedAt) else {
             interrupt()
             return event
@@ -537,10 +656,10 @@ final class EventTap {
                 let sides = (output.sides ?? 0) | ((stroke.sides ?? 0) & Modifiers.sideBits(for: extra))
                 output.sides = sides == 0 ? nil : sides
                 held[key] = Held(output: output, repeats: rule.actions[0].repeats)
-                return deliver(output, input: stroke, phase: phase, event: event, proxy: proxy)
+                return timed(.delivery) { deliver(output, input: stroke, phase: phase, event: event, proxy: proxy) }
             }
             held[key] = Held(output: nil, repeats: false)
-            execute(rule.actions, extra: extra, original: event, proxy: proxy)
+            timed(.actions) { execute(rule.actions, extra: extra, original: event, proxy: proxy) }
             return nil
         }
 
@@ -551,7 +670,7 @@ final class EventTap {
                enabled: enabled, inScope: scope.contains(app?.bundleIdentifier)) {
             var output = stroke
             output.modifiers = (stroke.modifiers & ~Modifiers.control) | Modifiers.command
-                output.sides = (stroke.sides ?? 0) & ~Modifiers.sideBits(for: Modifiers.control)
+            output.sides = (stroke.sides ?? 0) & ~Modifiers.sideBits(for: Modifiers.control)
             return replacement(output, input: stroke, phase: phase, event: event)
         }
         return event

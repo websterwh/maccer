@@ -5,6 +5,7 @@ import CoreGraphics
 import ServiceManagement
 import UniformTypeIdentifiers
 import MaccerCore
+import MaccerUserActions
 import SwiftUI
 import Darwin
 
@@ -26,6 +27,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var loginState: SMAppService.Status = .notRegistered
     private var scopeMenuSignature: String?
     private var permissionMenuSignature: String?
+    // Automation is optional for native remapping. Never ask for consent
+    // while opening a menu, starting the app, or processing an input event.
+    private var finderAutomationStatus: OSStatus?
+    private var finderAutomationChecking = false
+    private var finderAutomationRequesting = false
+    private let finderAutomationQueue = DispatchQueue(label: "com.websterwh.maccer.automation-permission", qos: .utility)
     private var sessionActive = true
     private var sleeping = false
     private var previewRecovery: HIDPreviewRecovery?
@@ -68,6 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ruleStore.onChange = { [weak self] rules in
             guard let self else { return }
             self.revokeHIDSession()
+            self.tap.cancelDeferredModifiers()
             self.tap.rules = rules
             self.refreshMenu()
         }
@@ -138,6 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceSessionChanged(_:)), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
         if independentHIDMode { beginPreviewRecovery(window: 0) }
         refreshLoginState()
+        refreshFinderAutomationStatus()
         checkPermissions()
     }
 
@@ -199,6 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tap.menuTracking = true
         // The login status is refreshed off the input run loop.
         refreshLoginState()
+        refreshFinderAutomationStatus()
         checkPermissions()
         menuTracking = true
     }
@@ -249,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let protected = InputSafety.excludedApplication(NSWorkspace.shared.frontmostApplication?.bundleIdentifier) || IsSecureEventInputEnabled()
         if !readiness.authorized || protected { tap.stop() }
         if readiness.authorized && !protected && !tap.interrupted && !tap.isRunning { _ = tap.start() }
-        refreshMenu()
+        refreshMenu(readiness: readiness)
         if tap.isRunning || tap.interrupted {
             permissionRetry?.invalidate(); permissionRetry = nil
             permissionAttempts = 0
@@ -267,13 +277,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func refreshMenu() {
+    private func refreshMenu(readiness: RemappingReadiness? = nil) {
         // Rebuilding submenus while the menu is tracking can invalidate the
         // user's current click or selected item.
         guard !menuTracking else { return }
-        let ax = AXIsProcessTrusted()
-        let listen = CGPreflightListenEventAccess()
-        let post = CGPreflightPostEventAccess()
+        let ax = readiness?.accessibility ?? AXIsProcessTrusted()
+        let listen = readiness?.listening ?? CGPreflightListenEventAccess()
+        let post = readiness?.posting ?? CGPreflightPostEventAccess()
         if independentHIDMode {
             status.title = previewRecovery?.observedHelper == true ? "Independent HID preview — hardware session" : "Independent HID preview — awaiting authorization"
         } else if externalMode {
@@ -320,6 +330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionSectionEnd.isHidden = externalMode
         permissionHelp.title = ax && listen && post ? "Permissions — Granted" : "Permissions — Attention needed"
         let permissionSignature = [ax, listen, post, tap.isRunning, tap.enabled].map { $0 ? "1" : "0" }.joined()
+            + "|" + String(finderAutomationStatus ?? -1) + "|" + String(finderAutomationRequesting)
         if permissionMenuSignature != permissionSignature {
             permissionMenuSignature = permissionSignature
             rebuildPermissionMenu(ax: ax, listen: listen, post: post)
@@ -334,6 +345,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Maccer: " + status.title)
         statusItem.button?.image?.isTemplate = true
         statusItem.button?.toolTip = "Maccer: " + status.title
+    }
+
+    private func refreshFinderAutomationStatus() {
+        guard !finderAutomationChecking, !finderAutomationRequesting, !independentHIDMode else { return }
+        finderAutomationChecking = true
+        finderAutomationQueue.async { [weak self] in
+            let result = FinderSelectionAuthority.automationStatus()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.finderAutomationChecking = false
+                if !self.finderAutomationRequesting { self.finderAutomationStatus = result }
+                self.refreshMenu()
+            }
+        }
+    }
+
+    @objc private func requestFinderAutomation() {
+        guard !finderAutomationRequesting, !externalMode, sessionActive, !sleeping else { return }
+        finderAutomationRequesting = true
+        refreshMenu()
+        // This is the only invocation of the prompting API, reached by an
+        // explicit menu click. Existing denials open System Settings instead.
+        finderAutomationQueue.async { [weak self] in
+            let before = FinderSelectionAuthority.automationStatus()
+            let result = before == -1744 ? FinderSelectionAuthority.requestAutomationConsent() : before
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.finderAutomationRequesting = false
+                self.finderAutomationStatus = result
+                if result == -1743, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+                    NSWorkspace.shared.open(url)
+                }
+                self.refreshMenu()
+            }
+        }
     }
 
     private func rebuildPermissionMenu(ax: Bool, listen: Bool, post: Bool) {
@@ -353,6 +399,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionMenu.addItem(.separator())
         add("Accessibility settings…", #selector(requestPermission), to: permissionMenu)
         add("Input Monitoring settings…", #selector(requestInputPermission), to: permissionMenu)
+        // A single optional permission entry, not a new top-level control.
+        let finderTitle: String
+        switch finderAutomationStatus {
+        case 0: finderTitle = "Finder Automation: Granted"
+        case -1744: finderTitle = "Allow Finder Automation…"
+        case -1743: finderTitle = "Finder Automation settings…"
+        default: finderTitle = "Finder Automation…"
+        }
+        let finderItem = NSMenuItem(title: finderTitle, action: #selector(requestFinderAutomation), keyEquivalent: "")
+        finderItem.target = self
+        finderItem.isEnabled = finderAutomationStatus != 0 && !finderAutomationRequesting && !independentHIDMode
+        permissionMenu.addItem(finderItem)
         if tap.enabled && !tap.isRunning {
             permissionMenu.addItem(retry)
         }
@@ -391,6 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// app never elevates itself or installs a privileged background agent.
     /// The bounded helper and native tap share a backend interlock.
     @objc private func toggleIndependentHID() {
+        guard !finderAutomationRequesting else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if self.independentHIDMode {
@@ -449,6 +508,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard independentHIDMode, var recovery = previewRecovery else {
             previewTimer?.invalidate(); previewTimer = nil
             return
+        }
+        if sessionPermit != nil && (!sessionActive || sleeping || !AXIsProcessTrusted() ||
+                                     !CGPreflightListenEventAccess() || !CGPreflightPostEventAccess() ||
+                                     IsSecureEventInputEnabled()) {
+            revokeHIDSession()
         }
         let lease = HIDBackendLock()
         let available = lease.acquire()

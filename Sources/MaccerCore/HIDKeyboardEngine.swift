@@ -104,7 +104,7 @@ public struct HIDKeyboardEngine {
     private enum Plan {
         case hold(Held)
         case sequence([Action], consumed: UInt64)
-        case userAction(UUID, HIDApplicationContext, HIDUserActionRequest.Purpose)
+        case userAction(HIDUserActionRequest)
     }
     private struct DeferredModifier {
         let device: UInt64
@@ -277,7 +277,7 @@ public struct HIDKeyboardEngine {
             if !candidate.supportedConditions {
                 guard candidate.focusConditions, let focusResolver else { return passthrough(usage, device: device) }
                 if focusRole == nil {
-                    focusRole = focusResolver(HIDUserActionRequest(ruleID: rule.id, context: context, issuedAt: now, purpose: .focus))
+                    focusRole = focusResolver(HIDUserActionRequest(ruleID: rule.id, context: context, issuedAt: now, input: input, deviceID: device, purpose: .focus))
                 }
                 // A query failure is not evidence of non-text focus. It may
                 // shadow lower-priority rules and must pass physical input.
@@ -285,8 +285,8 @@ public struct HIDKeyboardEngine {
             }
             guard candidate.full.matches(input, bundle: context.bundle, path: context.path,
                                          variable: { $0 == HIDUserActionPolicy.focusVariable ? (focusRole ?? "0") : (variables[$0] ?? "0") }) else { continue }
-            if userActionIDs.contains(rule.id) { return .userAction(rule.id, context, .action) }
-            if finderDeletionIDs.contains(rule.id) { return .userAction(rule.id, context, .finderDeletion) }
+            if userActionIDs.contains(rule.id) { return .userAction(HIDUserActionRequest(ruleID: rule.id, context: context, issuedAt: now, input: input, deviceID: device)) }
+            if finderDeletionIDs.contains(rule.id) { return .userAction(HIDUserActionRequest(ruleID: rule.id, context: context, issuedAt: now, input: input, deviceID: device, purpose: .finderDeletion)) }
             guard rule.input.modifiers & (Modifiers.fn | Modifiers.caps) == 0,
                   rule.alone.isEmpty, !rule.actions.isEmpty,
                   rule.actions.allSatisfy(Self.supportsAction) else { return passthrough(usage, device: device) }
@@ -476,11 +476,11 @@ public struct HIDKeyboardEngine {
                 } else {
                     appendHold(Held(device: device, input: usage, output: usage, consumed: 0, target: 0, mapped: false), into: &result)
                 }
-            case .userAction(let id, let app, let purpose):
+            case .userAction(let request):
                 // Never change application or launch a command in the middle
                 // of a held physical/synthetic key. Keep the ordinary input.
                 if report.keys.isEmpty, now.isFinite, userActions.isEmpty {
-                    userActions.append(HIDUserActionRequest(ruleID: id, context: app, issuedAt: now, purpose: purpose))
+                    userActions.append(request)
                     held.append(Held(device: device, input: usage, output: nil, consumed: 0, target: 0, mapped: false))
                 } else {
                     appendHold(Held(device: device, input: usage, output: usage, consumed: 0, target: 0, mapped: false), into: &result)

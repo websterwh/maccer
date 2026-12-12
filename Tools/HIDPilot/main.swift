@@ -8,45 +8,97 @@ func classifyHID(_ page: UInt32, _ usage: UInt32, _ relative: Bool,
     HIDReportRoute.classify(page: page, usage: usage, relative: relative, minimum: minimum, maximum: maximum).rawValue
 }
 
-private final class Pilot {
-    var router: HIDInputRouter
+/// The device callback is the only caller. A sequence is never reused,
+/// including when a request fails; transport failure ends capture.
+private final class BrokerTransport {
     let socketPath: String
     let owner: uid_t
     let appPID: pid_t
-    init(rules: [RemapRule], scope: ApplicationScope, socketPath: String, owner: uid_t, appPID: pid_t) {
-        router = HIDInputRouter(rules: rules, allowUserActions: true, allowFinderDeletion: true, scope: scope, focusResolver: { request in
-            let deadline = request.issuedAt + HIDActionSocket.timeout
-            let fd = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID, deadline: deadline)
-            guard fd >= 0 else { return nil }
-            defer { close(fd) }
-            guard HIDActionSocket.send(request, fd: fd, deadline: deadline) else { return nil }
-            return HIDActionSocket.receiveFocusRole(fd: fd, deadline: deadline)
-        })
-        self.socketPath = socketPath
-        self.owner = owner
-        self.appPID = appPID
+    private var sequence: UInt64 = 0
+    private(set) var failed = false
+    private var pendingDeletionUntil: TimeInterval = 0
+
+    init(socketPath: String, owner: uid_t, appPID: pid_t) {
+        self.socketPath = socketPath; self.owner = owner; self.appPID = appPID
+    }
+
+    private func connect(_ kind: HIDActionFrame.Kind, request: HIDUserActionRequest? = nil) -> (Int32, TimeInterval)? {
+        guard !failed, sequence < 24_000 else { failed = true; return nil }
+        sequence += 1
+        let issuedAt = request?.issuedAt ?? ProcessInfo.processInfo.systemUptime
+        let deadline = issuedAt + HIDActionSocket.timeout
+        let fd = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID, deadline: deadline)
+        guard fd >= 0 else { failed = true; return nil }
+        let frame = HIDActionFrame(kind: kind, sequence: sequence, issuedAt: issuedAt, request: request)
+        guard HIDActionSocket.sendFrame(frame, fd: fd, deadline: deadline) else {
+            close(fd); failed = true; return nil
+        }
+        return (fd, deadline)
+    }
+
+    func startup() -> Bool {
+        guard let (fd, deadline) = connect(.startup) else { return false }
+        defer { close(fd) }
+        let ok = HIDActionSocket.read(fd, count: 1, deadline: deadline) == [1]
+        if !ok { failed = true }
+        return ok
+    }
+
+    func focus(_ request: HIDUserActionRequest) -> String? {
+        guard let (fd, deadline) = connect(.request, request: request) else { return nil }
+        defer { close(fd) }
+        switch HIDActionSocket.receiveFocusReply(fd: fd, deadline: deadline) {
+        case .role(let role): return role
+        case .denied: return nil
+        case .disconnected: failed = true; return nil
+        }
     }
 
     func send(_ request: HIDUserActionRequest) -> Bool {
-        let deadline = request.issuedAt + HIDActionSocket.timeout
-        let fd = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID, deadline: deadline)
-        guard fd >= 0 else { return false }
+        guard let (fd, deadline) = connect(.request, request: request) else { return false }
         defer { close(fd) }
-        guard HIDActionSocket.send(request, fd: fd, deadline: deadline),
-              var reply = HIDActionSocket.read(fd, count: 1, deadline: deadline) else { return false }
+        guard var reply = HIDActionSocket.read(fd, count: 1, deadline: deadline) else { failed = true; return false }
         if request.purpose == .finderDeletion && reply == [2] {
-            // A prepared snapshot cannot be acted on until this live
-            // input request explicitly commits it over the same socket.
             guard HIDActionSocket.write(fd, bytes: [3], deadline: deadline),
-                  let committed = HIDActionSocket.read(fd, count: 1, deadline: deadline) else { return false }
+                  let committed = HIDActionSocket.read(fd, count: 1, deadline: deadline) else {
+                failed = true; return false
+            }
             reply = committed
         }
-        // Explicit denial is a safe no-op; lost transport aborts capture.
-        return reply == [1] || reply == [0]
+        guard reply == [1] || reply == [0] else { failed = true; return false }
+        if request.purpose == .finderDeletion && reply == [1] {
+            pendingDeletionUntil = ProcessInfo.processInfo.systemUptime + 3
+        }
+        return true
+    }
+
+    /// New meaningful input from an authorized interface cancels an older
+    /// deletion transaction before it can proceed. Releases and ordinary
+    /// pointer motion do not cancel the initiating shortcut.
+    func cancelPendingDeletion(route: HIDReportRoute, value: Int64) -> Bool {
+        guard ProcessInfo.processInfo.systemUptime < pendingDeletionUntil else { return true }
+        guard value != 0, route != .x, route != .y else { return true }
+        pendingDeletionUntil = 0
+        guard let (fd, deadline) = connect(.cancel) else { return false }
+        defer { close(fd) }
+        let ok = HIDActionSocket.read(fd, count: 1, deadline: deadline) == [1]
+        if !ok { failed = true }
+        return ok
+    }
+}
+
+private final class Pilot {
+    var router: HIDInputRouter
+    let transport: BrokerTransport
+    init(rules: [RemapRule], scope: ApplicationScope, socketPath: String, owner: uid_t, appPID: pid_t) {
+        let transport = BrokerTransport(socketPath: socketPath, owner: owner, appPID: appPID)
+        self.transport = transport
+        router = HIDInputRouter(rules: rules, allowUserActions: true, allowFinderDeletion: true, scope: scope,
+                                focusResolver: { transport.focus($0) })
     }
 
     func emit(_ reports: [HIDOutputReport]) {
-        guard !router.failed else { maccer_hid_abort(); return }
+        guard !router.failed, !transport.failed else { maccer_hid_abort(); return }
         for output in reports {
             let ok: Bool
             switch output {
@@ -59,7 +111,7 @@ private final class Pilot {
             case .auxiliary(.pointer(let report)):
                 ok = maccer_hid_post_pointer(report.buttons, report.x, report.y, report.wheel, report.pan)
             case .userAction(let request):
-                ok = send(request)
+                ok = transport.send(request)
             }
             if !ok { maccer_hid_abort(); return }
         }
@@ -87,6 +139,7 @@ private func loadRules(_ path: String, owner: uid_t) throws -> (rules: [RemapRul
         data.append(chunk)
     }
     guard data.count <= limit else { throw RuleError.invalid("Rules too large") }
+    guard data.count <= limit, fstat(fd, &info) == 0, info.st_size == data.count else { throw RuleError.invalid("Rules changed during read") }
     let result = try RuleImporter.decode(data)
     guard result.warnings.isEmpty else { throw RuleError.invalid("Invalid rules") }
     let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -142,13 +195,6 @@ do {
         exit(4)
     }
     let socketPath = directory + "/actions.sock"
-    let probe = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID,
-                                        deadline: ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout)
-    guard probe >= 0 else {
-        fputs("Authorized user-session broker unavailable. No input was opened.\n", stderr)
-        exit(4)
-    }
-    close(probe)
     let pilot = Pilot(rules: loaded.rules, scope: scope, socketPath: socketPath, owner: owner, appPID: appPID)
     let result = ids.withUnsafeBufferPointer { selected in
         maccer_hid_run(selected.baseAddress, selected.count, args[4], pathDigest, loaded.digest, scopeDigest, Unmanaged.passUnretained(pilot).toOpaque(), { context, device, rawRoute, usage, value, bundle, path, capsLock, pid in
@@ -156,6 +202,7 @@ do {
             let p = Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue()
             let app = bundle.map { HIDApplicationContext(bundle: String(cString: $0), path: path.map { String(cString: $0) } ?? "", capsLock: capsLock, processID: pid) }
             guard let route = HIDReportRoute(rawValue: rawRoute) else { maccer_hid_abort(); return }
+            guard p.transport.cancelPendingDeletion(route: route, value: value) else { maccer_hid_abort(); return }
             let reports = p.router.process(route: route, device: device, usage: usage, value: value, context: app)
             p.emit(reports)
         }, { context, bundle, path, capsLock, pid in
@@ -167,6 +214,9 @@ do {
         }, { context in
             guard let context else { return true }
             return Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue().router.requiresFreshMotionContext
+        }, { context in
+            guard let context else { return false }
+            return Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue().transport.startup()
         })
     }
     withExtendedLifetime(pilot) {}

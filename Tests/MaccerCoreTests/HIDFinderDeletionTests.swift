@@ -33,7 +33,7 @@ final class HIDFinderDeletionTests: XCTestCase {
         changed = r; changed.optional = Modifiers.command
         XCTAssertFalse(HIDFinderDeletionPolicy.supports(changed))
         let policy = HIDUserActionPolicy(rules: [r])
-        let request = HIDUserActionRequest(ruleID: r.id, context: context, issuedAt: 1, purpose: .finderDeletion)
+        let request = HIDUserActionRequest(ruleID: r.id, context: context, issuedAt: 1, input: Stroke(code: 117, modifiers: Modifiers.shift, sides: 2), deviceID: 1, purpose: .finderDeletion)
         XCTAssertTrue(policy.authorizeFinderDeletion(request, current: context, focusRole: "AXOutline", now: 1.01))
         XCTAssertNil(policy.authorize(request, current: context, now: 1.01))
         for role in ["0", "", "AXUnknown", "AXTextField", "AXTextEditable"] {
@@ -47,7 +47,7 @@ final class HIDFinderDeletionTests: XCTestCase {
         var router = HIDInputRouter(rules: [r], allowUserActions: true, allowFinderDeletion: true, focusResolver: { _ in "AXOutline" })
         _ = router.process(route: .keyboard, device: 1, usage: 225, value: 1, context: context, now: 1)
         let reports = router.process(route: .keyboard, device: 1, usage: 76, value: 1, context: context, now: 1.01)
-        XCTAssertEqual(reports, [.userAction(HIDUserActionRequest(ruleID: r.id, context: context, issuedAt: 1.01, purpose: .finderDeletion))])
+        XCTAssertEqual(reports, [.userAction(HIDUserActionRequest(ruleID: r.id, context: context, issuedAt: 1.01, input: Stroke(code: 117, modifiers: Modifiers.shift, sides: 2), deviceID: 1, purpose: .finderDeletion))])
         XCTAssertTrue(router.process(route: .keyboard, device: 1, usage: 76, value: 1, context: context, now: 1.02).isEmpty)
         _ = router.process(route: .keyboard, device: 1, usage: 76, value: 0, context: context, now: 1.03)
         XCTAssertEqual(router.process(route: .keyboard, device: 1, usage: 225, value: 0, context: context, now: 1.04), [.keyboard(.init())])
@@ -164,4 +164,91 @@ final class HIDFinderDeletionTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: result.recoveryDirectories[0].appendingPathComponent("item"), encoding: .utf8), "original")
         }
     }
+    func testSelectionRevocationAfterScanPreventsStaging() throws {
+        try fixture { root in
+            let item = root.appendingPathComponent("fixture filename")
+            try write("original", item)
+            let transaction = try FinderDeletionTransaction(selection: [item])
+            let result = transaction.execute(preStageAuthorized: { false }) { true }
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: item, encoding: .utf8), "original")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testStagedSubtreeMutationAbortsBeforeAnyPurge() throws {
+        try fixture { root in
+            let dir = root.appendingPathComponent("selected", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+            let item = dir.appendingPathComponent("original")
+            try write("original", item)
+            let transaction = try FinderDeletionTransaction(selection: [dir])
+            var inserted = false
+            let result = transaction.execute {
+                if !inserted, let stage = self.stages(root).first,
+                   self.exists(stage.appendingPathComponent("selected/original")) {
+                    inserted = true
+                    try? self.write("new", stage.appendingPathComponent("selected/new"))
+                }
+                return true
+            }
+            XCTAssertTrue(inserted)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: item, encoding: .utf8), "original")
+            XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("new"), encoding: .utf8), "new")
+        }
+    }
+
+    func testOnlyOneConcurrentExecutionCanConsumeTransaction() throws {
+        try fixture { root in
+            let item = root.appendingPathComponent("selected")
+            try write("fixture", item)
+            let transaction = try FinderDeletionTransaction(selection: [item])
+            let lock = NSLock()
+            var results: [FinderDeletionTransaction.Result] = []
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                let result = transaction.execute { true }
+                lock.lock(); results.append(result); lock.unlock()
+            }
+            XCTAssertEqual(results.filter(\.completed).count, 1)
+            XCTAssertEqual(results.map(\.removed).reduce(0,+), 1)
+            XCTAssertFalse(exists(item))
+        }
+    }
+
+    func testFinderPriorityAndActualCapsCondition() {
+        var first = rule()
+        first.optional = Modifiers.caps
+        let second = rule()
+        let app = HIDApplicationContext(bundle: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app", capsLock: true, processID: 99)
+        let stroke = Stroke(code: 117, modifiers: Modifiers.shift | Modifiers.caps, sides: 2)
+        let policy = HIDUserActionPolicy(rules: [first, second])
+        let r1 = HIDUserActionRequest(ruleID: first.id, context: app, issuedAt: 1, input: stroke, deviceID: 1, purpose: .finderDeletion)
+        let r2 = HIDUserActionRequest(ruleID: second.id, context: app, issuedAt: 1, input: stroke, deviceID: 1, purpose: .finderDeletion)
+        XCTAssertTrue(policy.authorizeFinderDeletion(r1, current: app, focusRole: "AXOutline", now: 1.01))
+        XCTAssertFalse(policy.authorizeFinderDeletion(r2, current: app, focusRole: "AXOutline", now: 1.01))
+        let normal = HIDApplicationContext(bundle: app.bundle, path: app.path, processID: app.processID)
+        XCTAssertFalse(policy.authorizeFinderDeletion(r1, current: normal, focusRole: "AXOutline", now: 1.01))
+    }
+
+    func testHomeIdentityAndHardLinkAliasesAreRejected() throws {
+        try fixture { root in
+            let home = root.appendingPathComponent("MockHome", isDirectory: true)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+            let caseAlias = root.appendingPathComponent("mockhome", isDirectory: true)
+            if self.exists(caseAlias) {
+                XCTAssertThrowsError(try FinderDeletionTransaction(selection: [caseAlias], home: home))
+            }
+            XCTAssertThrowsError(try FinderDeletionTransaction(selection: [root], home: home))
+            let item = root.appendingPathComponent("original")
+            let alias = root.appendingPathComponent("hardlink")
+            try write("fixture", item)
+            try FileManager.default.linkItem(at: item, to: alias)
+            XCTAssertThrowsError(try FinderDeletionTransaction(selection: [item, alias], home: home))
+            XCTAssertEqual(try String(contentsOf: item, encoding: .utf8), "fixture")
+        }
+    }
+
 }

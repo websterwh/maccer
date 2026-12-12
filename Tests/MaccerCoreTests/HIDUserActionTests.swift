@@ -18,7 +18,7 @@ final class HIDUserActionTests: XCTestCase {
         var router = HIDInputRouter(rules: [r], allowUserActions: true)
         XCTAssertEqual(router.process(route: .keyboard, device: 1, usage: 227, value: 1, context: app, now: 1),
                        [.keyboard(.init(modifiers: 8))])
-        let expected = HIDUserActionRequest(ruleID: r.id, context: app, issuedAt: 1.01)
+        let expected = HIDUserActionRequest(ruleID: r.id, context: app, issuedAt: 1.01, input: Stroke(code: 14, modifiers: Modifiers.command, sides: 8), deviceID: 1)
         XCTAssertEqual(router.process(route: .keyboard, device: 1, usage: 8, value: 1, context: app, now: 1.01), [.userAction(expected)])
         XCTAssertEqual(router.process(route: .keyboard, device: 1, usage: 8, value: 1, context: app, now: 1.02), [])
         XCTAssertEqual(router.process(route: .keyboard, device: 1, usage: 8, value: 0, context: app, now: 1.03), [])
@@ -32,7 +32,7 @@ final class HIDUserActionTests: XCTestCase {
         protected.conditions += [Condition(type: "variable_unless", name: "accessibility.focused_ui_element.role_string", value: "0"),
                                  Condition(type: "focused_nontext")]
         XCTAssertFalse(HIDUserActionPolicy.supports(protected))
-        let request = HIDUserActionRequest(ruleID: protected.id, context: app, issuedAt: 1)
+        let request = HIDUserActionRequest(ruleID: protected.id, context: app, issuedAt: 1, input: Stroke(code: 14, modifiers: Modifiers.command, sides: 8), deviceID: 1)
         XCTAssertNil(HIDUserActionPolicy(rules: [protected]).authorize(request, current: app, now: 1.01))
         var router = HIDInputRouter(rules: [protected, rule()], allowUserActions: true)
         _ = router.process(route: .keyboard, device: 1, usage: 227, value: 1, context: app, now: 1)
@@ -42,7 +42,7 @@ final class HIDUserActionTests: XCTestCase {
 
     func testBrokerDisabledDuplicateIDOrStaleContext() {
         let r = rule()
-        let request = HIDUserActionRequest(ruleID: r.id, context: app, issuedAt: 1)
+        let request = HIDUserActionRequest(ruleID: r.id, context: app, issuedAt: 1, input: Stroke(code: 14, modifiers: Modifiers.command, sides: 8), deviceID: 1)
         let policy = HIDUserActionPolicy(rules: [r])
         XCTAssertNil(policy.authorize(request, current: app, now: 1.11))
         XCTAssertNil(policy.authorize(request, current: app, now: 0.99))
@@ -65,7 +65,7 @@ final class HIDUserActionTests: XCTestCase {
         XCTAssertTrue(HIDActionSocket.configure(fds[0]))
         XCTAssertTrue(HIDActionSocket.configure(fds[1]))
         let now = ProcessInfo.processInfo.systemUptime
-        let request = HIDUserActionRequest(ruleID: rule().id, context: app, issuedAt: now)
+        let request = HIDUserActionRequest(ruleID: rule().id, context: app, issuedAt: now, input: Stroke(code: 14, modifiers: Modifiers.command, sides: 8), deviceID: 1)
         XCTAssertTrue(HIDActionSocket.send(request, fd: fds[0], deadline: now + 1))
         XCTAssertEqual(HIDActionSocket.receive(fd: fds[1], deadline: now + 1), request)
         XCTAssertTrue(HIDActionSocket.write(fds[1], bytes: [1], deadline: now + 1))
@@ -161,7 +161,7 @@ final class HIDUserActionTests: XCTestCase {
         r.conditions.append(Condition(type: "focused_nontext"))
         r.actions = [Action(kind: "shell", value: "never executed", repeats: false)]
         let policy = HIDUserActionPolicy(rules: [r])
-        let request = HIDUserActionRequest(ruleID: r.id, context: app, issuedAt: 1, purpose: .focus)
+        let request = HIDUserActionRequest(ruleID: r.id, context: app, issuedAt: 1, input: Stroke(code: 14, modifiers: Modifiers.command, sides: 8), deviceID: 1, purpose: .focus)
         XCTAssertTrue(policy.authorizeFocus(request, current: app, now: 1.01))
         XCTAssertFalse(policy.authorizeFocus(request, current: app, now: 1.1))
         XCTAssertNil(policy.authorize(request, current: app, now: 1.01))
@@ -174,4 +174,56 @@ final class HIDUserActionTests: XCTestCase {
         XCTAssertEqual(HIDActionSocket.receiveFocusRole(fd: fds[1], deadline: deadline), "AXOutline")
         XCTAssertFalse(HIDActionSocket.sendFocusRole("AXUnknown", fd: fds[0], deadline: deadline))
     }
+    func testActualInputAndOriginalPriorityAreRequired() {
+        let r = rule()
+        let stroke = Stroke(code: 14, modifiers: Modifiers.command, sides: 8)
+        func request(_ input: Stroke, device: UInt64 = 1) -> HIDUserActionRequest {
+            .init(ruleID: r.id, context: app, issuedAt: 1, input: input, deviceID: device)
+        }
+        let policy = HIDUserActionPolicy(rules: [r])
+        XCTAssertEqual(policy.authorize(request(stroke), current: app, now: 1.01), r.actions.first)
+        XCTAssertNil(policy.authorize(request(.init(code: 9, modifiers: Modifiers.command, sides: 8)), current: app, now: 1.01))
+        XCTAssertNil(policy.authorize(request(.init(code: 14, modifiers: Modifiers.control, sides: 1)), current: app, now: 1.01))
+        XCTAssertNil(policy.authorize(request(.init(code: 14, modifiers: Modifiers.command, sides: 1)), current: app, now: 1.01))
+        XCTAssertNil(policy.authorize(request(stroke, device: 0), current: app, now: 1.01))
+        var higher = RemapRule(title: "Higher priority", input: r.input, actions: [Action(stroke: .init(code: 9))])
+        XCTAssertNil(HIDUserActionPolicy(rules: [higher, r]).authorize(request(stroke), current: app, now: 1.01))
+        higher.conditions = [Condition(type: "frontmost_application_if", bundles: ["^other$"])]
+        XCTAssertNotNil(HIDUserActionPolicy(rules: [higher, r]).authorize(request(stroke), current: app, now: 1.01))
+        higher.conditions = [Condition(type: "variable_if", name: "local", value: "1")]
+        XCTAssertNil(HIDUserActionPolicy(rules: [higher, r]).authorize(request(stroke), current: app, now: 1.01))
+    }
+
+    func testWireSessionRequiresStartupAndConsecutiveFrames() {
+        let r = rule()
+        let request = HIDUserActionRequest(ruleID: r.id, context: app, issuedAt: 1.02,
+            input: Stroke(code: 14, modifiers: Modifiers.command, sides: 8), deviceID: 1)
+        var session = HIDActionSession()
+        let start = HIDActionFrame(kind: .startup, sequence: 1, issuedAt: 1)
+        let action = HIDActionFrame(kind: .request, sequence: 2, issuedAt: 1.02, request: request)
+        XCTAssertFalse(session.accept(action, now: 1.03))
+        XCTAssertFalse(session.accept(start, now: 2))
+        XCTAssertTrue(session.accept(start, now: 1.01))
+        XCTAssertFalse(session.accept(start, now: 1.01))
+        XCTAssertTrue(session.accept(action, now: 1.03))
+        XCTAssertFalse(session.accept(action, now: 1.03))
+        XCTAssertFalse(session.accept(.init(kind: .cancel, sequence: 4, issuedAt: 1.04), now: 1.05))
+        XCTAssertFalse(session.accept(.init(kind: .request, sequence: 3, issuedAt: 1.04, request: request), now: 1.05))
+        XCTAssertTrue(session.accept(.init(kind: .cancel, sequence: 3, issuedAt: 1.04), now: 1.05))
+        XCTAssertFalse(session.accept(.init(kind: .startup, sequence: 4, issuedAt: 1.05), now: 1.06))
+    }
+
+    func testFrameAndExplicitFocusDenial() {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        defer { close(fds[0]); close(fds[1]) }
+        let now = ProcessInfo.processInfo.systemUptime
+        let frame = HIDActionFrame(kind: .startup, sequence: 1, issuedAt: now)
+        XCTAssertTrue(HIDActionSocket.sendFrame(frame, fd: fds[0], deadline: now + 1))
+        XCTAssertEqual(HIDActionSocket.receiveFrame(fd: fds[1], deadline: now + 1), frame)
+        XCTAssertTrue(HIDActionSocket.write(fds[1], bytes: [0], deadline: now + 1))
+        XCTAssertEqual(HIDActionSocket.receiveFocusReply(fd: fds[0], deadline: now + 1), .denied)
+        XCTAssertEqual(HIDActionSocket.receiveFocusReply(fd: fds[0], deadline: now + 0.01), .disconnected)
+    }
+
 }

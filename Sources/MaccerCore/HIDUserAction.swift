@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-/// Only a rule identifier and the foreground identity cross the privilege
-/// boundary. Commands, application names and other executable arguments are
+/// Only the matched shortcut, selected source device, rule identifier and
+/// foreground identity cross the privilege boundary. Executable arguments are
 /// taken exclusively from the user's immutable authorized rule snapshot.
 public struct HIDUserActionRequest: Codable, Equatable {
     public enum Purpose: String, Codable, Hashable { case action, focus, finderDeletion }
@@ -12,13 +12,17 @@ public struct HIDUserActionRequest: Codable, Equatable {
     public let path: String
     public let processID: Int32?
     public let issuedAt: TimeInterval
-    public init(ruleID: UUID, context: HIDApplicationContext, issuedAt: TimeInterval, purpose: Purpose = .action) {
+    public let input: Stroke
+    public let deviceID: UInt64
+    public init(ruleID: UUID, context: HIDApplicationContext, issuedAt: TimeInterval, input: Stroke, deviceID: UInt64, purpose: Purpose = .action) {
         self.purpose = purpose
         self.ruleID = ruleID
         bundle = context.bundle
         path = context.path
         processID = context.processID
         self.issuedAt = issuedAt
+        self.input = input
+        self.deviceID = deviceID
     }
 }
 
@@ -26,10 +30,18 @@ public struct HIDUserActionPolicy {
     private let rules: [UUID: CompiledRule]
     private let focusRules: [UUID: CompiledRule]
     private let finderDeletionRules: [UUID: CompiledRule]
+    private let ordered: [UInt16: [CompiledRule]]
+    private let orderedApps: [UUID: CompiledRule]
     public static let focusVariable = "accessibility.focused_ui_element.role_string"
 
     public init(rules: [RemapRule]) {
         let groups = Dictionary(grouping: rules, by: \.id)
+        ordered = Dictionary(grouping: rules.filter { $0.enabled && $0.input.kind == "key" }.map(CompiledRule.init), by: { $0.rule.input.code })
+        orderedApps = groups.compactMapValues { group in
+            guard group.count == 1, var rule = group.first else { return nil }
+            rule.conditions = rule.conditions.filter(Self.isAppCondition)
+            return CompiledRule(rule)
+        }
         self.rules = groups.compactMapValues { group in
             guard group.count == 1, let rule = group.first, Self.supports(rule) else { return nil }
             return CompiledRule(rule)
@@ -81,50 +93,108 @@ public struct HIDUserActionPolicy {
         }
     }
 
+    private func valid(_ request: HIDUserActionRequest, current: HIDApplicationContext?, now: TimeInterval) -> Bool {
+        guard let current, !InputSafety.excludedApplication(current.bundle),
+              request.bundle == current.bundle, request.path == current.path,
+              request.processID == current.processID,
+              request.issuedAt.isFinite, now.isFinite, now >= request.issuedAt,
+              now - request.issuedAt <= HIDActionSocket.timeout,
+              request.deviceID != 0, request.input.kind == "key",
+              HIDKeyboardUsage.usage(request.input.code) != nil, !KeyCodes.isModifier(request.input.code),
+              request.input.modifiers & ~Modifiers.all == 0,
+              let sides = request.input.sides, sides & ~Modifiers.sideMask == 0,
+              sides & ~Modifiers.sideBits(for: request.input.modifiers) == 0,
+              (request.input.modifiers & Modifiers.caps != 0) == current.capsLock else { return false }
+        return true
+    }
+
+    /// Independently reproduce original first-match priority for executable
+    /// actions using the actual shortcut. Unknown local/system state may
+    /// shadow an action, so never assume it away in the privileged boundary.
+    /// The helper remains responsible for local variables on keyboard-only
+    /// rules, not for supplying an authorization decision for an action.
+    private func firstMatch(_ request: HIDUserActionRequest, current: HIDApplicationContext,
+                            focusRole: String?) -> UUID? {
+        for candidate in ordered[request.input.code] ?? [] where candidate.rule.matches(request.input) {
+            let conditions = candidate.rule.conditions
+            if current.path.isEmpty && conditions.contains(where: { !$0.paths.isEmpty }) { return nil }
+            // Compile app-only counterparts once in init (see orderedApps).
+            guard let scoped = orderedApps[candidate.rule.id] else { return nil }
+            if !scoped.matches(request.input, bundle: current.bundle, path: current.path, variable: { _ in "0" }) { continue }
+            if conditions.contains(where: { !Self.isAppCondition($0) && !Self.isFocusCondition($0) }) { return nil }
+            if conditions.contains(where: Self.isFocusCondition), focusRole == nil { return nil }
+            if candidate.matches(request.input, bundle: current.bundle, path: current.path,
+                                 variable: { $0 == Self.focusVariable ? (focusRole ?? "0") : "0" }) {
+                return candidate.rule.id
+            }
+        }
+        return nil
+    }
+
     public func authorize(_ request: HIDUserActionRequest, current: HIDApplicationContext?,
                           now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Action? {
-        guard request.purpose == .action, let current, !InputSafety.excludedApplication(current.bundle),
-              request.bundle == current.bundle, request.path == current.path, request.processID == current.processID,
-              request.issuedAt.isFinite, now.isFinite,
-              now >= request.issuedAt, now - request.issuedAt <= 0.100,
-              let candidate = rules[request.ruleID],
-              !current.path.isEmpty || !candidate.rule.conditions.contains(where: { !$0.paths.isEmpty }),
-              candidate.matches(candidate.rule.input, bundle: current.bundle, path: current.path, variable: { _ in "0" })
-        else { return nil }
+        guard request.purpose == .action, valid(request, current: current, now: now),
+              let current, let candidate = rules[request.ruleID],
+              firstMatch(request, current: current, focusRole: nil) == request.ruleID else { return nil }
         return candidate.rule.actions.first
     }
 
-    /// An exact, current app-only rule check authorizes reading the role of
-    /// the focused accessibility element, not its value, text or selection.
+    /// A bounded read of the current role only. It never grants action
+    /// execution; the full first-match check is independent and later.
     public func authorizeFocus(_ request: HIDUserActionRequest, current: HIDApplicationContext?,
                                now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard request.purpose == .focus, let current, !InputSafety.excludedApplication(current.bundle),
-              request.bundle == current.bundle, request.path == current.path, request.processID == current.processID,
-              request.issuedAt.isFinite, now.isFinite, now >= request.issuedAt,
-              now - request.issuedAt <= HIDActionSocket.timeout,
-              let candidate = focusRules[request.ruleID],
-              !current.path.isEmpty || !candidate.rule.conditions.contains(where: { !$0.paths.isEmpty })
-        else { return false }
-        return candidate.matches(candidate.rule.input, bundle: current.bundle, path: current.path, variable: { _ in "0" })
+        guard request.purpose == .focus, valid(request, current: current, now: now),
+              let current, let candidate = focusRules[request.ruleID],
+              !current.path.isEmpty || !candidate.rule.conditions.contains(where: { !$0.paths.isEmpty }) else { return false }
+        return candidate.matches(request.input, bundle: current.bundle, path: current.path, variable: { _ in "0" })
     }
 
     public func authorizeFinderDeletion(_ request: HIDUserActionRequest, current: HIDApplicationContext?,
                                         focusRole: String?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard request.purpose == .finderDeletion, let current,
-              current.bundle == "com.apple.finder", request.bundle == current.bundle, request.path == current.path,
-              request.processID == current.processID,
+        guard request.purpose == .finderDeletion, valid(request, current: current, now: now),
+              let current, current.bundle == "com.apple.finder",
               let focusRole, Self.validFocusRole(focusRole), !focusRole.hasPrefix("AXText"),
-              request.issuedAt.isFinite, now.isFinite, now >= request.issuedAt,
-              now - request.issuedAt <= HIDActionSocket.timeout,
-              let candidate = finderDeletionRules[request.ruleID] else { return false }
-        let modifiers = candidate.rule.input.modifiers | (current.capsLock ? Modifiers.caps : 0)
-        let input = Stroke(code: candidate.rule.input.code, modifiers: modifiers)
-        return candidate.matches(input, bundle: current.bundle, path: current.path,
-                                 variable: { $0 == Self.focusVariable ? focusRole : "0" })
+              finderDeletionRules[request.ruleID] != nil else { return false }
+        return firstMatch(request, current: current, focusRole: focusRole) == request.ruleID
     }
 
     public static func validFocusRole(_ role: String) -> Bool {
         role.hasPrefix("AX") && role != "AXUnknown" && role.utf8.count <= 255
+    }
+}
+
+/// An exclusive broker session accepts one startup frame and strictly
+/// consecutive frames thereafter. No replay window that resets on timeouts.
+public struct HIDActionFrame: Codable, Equatable {
+    public enum Kind: String, Codable { case startup, request, cancel }
+    public let kind: Kind
+    public let sequence: UInt64
+    public let issuedAt: TimeInterval
+    public let request: HIDUserActionRequest?
+    public init(kind: Kind, sequence: UInt64, issuedAt: TimeInterval, request: HIDUserActionRequest? = nil) {
+        self.kind = kind; self.sequence = sequence; self.issuedAt = issuedAt; self.request = request
+    }
+}
+
+public struct HIDActionSession {
+    public private(set) var started = false
+    private var sequence: UInt64 = 0
+    public init() {}
+    public mutating func accept(_ frame: HIDActionFrame, now: TimeInterval) -> Bool {
+        guard now.isFinite, frame.issuedAt.isFinite, now >= frame.issuedAt,
+              now - frame.issuedAt <= HIDActionSocket.timeout,
+              sequence < 24_000, frame.sequence == sequence + 1 else { return false }
+        switch frame.kind {
+        case .startup:
+            guard !started, frame.request == nil else { return false }
+            started = true
+        case .cancel:
+            guard started, frame.request == nil else { return false }
+        case .request:
+            guard started, let request = frame.request, request.issuedAt == frame.issuedAt else { return false }
+        }
+        sequence = frame.sequence
+        return true
     }
 }
 
@@ -253,19 +323,35 @@ public enum HIDActionSocket {
         return ok ? bytes : nil
     }
 
-    public static func send(_ request: HIDUserActionRequest, fd: Int32, deadline: TimeInterval) -> Bool {
-        guard let data = try? JSONEncoder().encode(request), !data.isEmpty, data.count <= maxMessage else { return false }
+    private static func sendValue<T: Encodable>(_ value: T, fd: Int32, deadline: TimeInterval) -> Bool {
+        guard let data = try? JSONEncoder().encode(value), !data.isEmpty, data.count <= maxMessage else { return false }
         let size = UInt32(data.count)
         let header = [UInt8(size >> 24), UInt8(truncatingIfNeeded: size >> 16),
                       UInt8(truncatingIfNeeded: size >> 8), UInt8(truncatingIfNeeded: size)]
         return write(fd, bytes: header + data, deadline: deadline)
     }
 
-    public static func receive(fd: Int32, deadline: TimeInterval) -> HIDUserActionRequest? {
+    private static func receiveValue<T: Decodable>(_ type: T.Type, fd: Int32, deadline: TimeInterval) -> T? {
         guard let header = read(fd, count: 4, deadline: deadline) else { return nil }
         let count = header.reduce(0) { ($0 << 8) | Int($1) }
         guard let data = read(fd, count: count, deadline: deadline) else { return nil }
-        return try? JSONDecoder().decode(HIDUserActionRequest.self, from: Data(data))
+        return try? JSONDecoder().decode(type, from: Data(data))
+    }
+
+    public static func send(_ request: HIDUserActionRequest, fd: Int32, deadline: TimeInterval) -> Bool {
+        sendValue(request, fd: fd, deadline: deadline)
+    }
+
+    public static func receive(fd: Int32, deadline: TimeInterval) -> HIDUserActionRequest? {
+        receiveValue(HIDUserActionRequest.self, fd: fd, deadline: deadline)
+    }
+
+    public static func sendFrame(_ frame: HIDActionFrame, fd: Int32, deadline: TimeInterval) -> Bool {
+        sendValue(frame, fd: fd, deadline: deadline)
+    }
+
+    public static func receiveFrame(fd: Int32, deadline: TimeInterval) -> HIDActionFrame? {
+        receiveValue(HIDActionFrame.self, fd: fd, deadline: deadline)
     }
 
     public static func sendFocusRole(_ role: String, fd: Int32, deadline: TimeInterval) -> Bool {
@@ -274,10 +360,18 @@ public enum HIDActionSocket {
         return write(fd, bytes: [UInt8(bytes.count)] + bytes, deadline: deadline)
     }
 
+    public enum FocusReply: Equatable { case role(String), denied, disconnected }
+
+    public static func receiveFocusReply(fd: Int32, deadline: TimeInterval) -> FocusReply {
+        guard let header = read(fd, count: 1, deadline: deadline) else { return .disconnected }
+        if header == [0] { return .denied }
+        guard let data = read(fd, count: Int(header[0]), deadline: deadline),
+              let role = String(bytes: data, encoding: .utf8), HIDUserActionPolicy.validFocusRole(role) else { return .disconnected }
+        return .role(role)
+    }
+
     public static func receiveFocusRole(fd: Int32, deadline: TimeInterval) -> String? {
-        guard let header = read(fd, count: 1, deadline: deadline),
-              let data = read(fd, count: Int(header[0]), deadline: deadline),
-              let role = String(bytes: data, encoding: .utf8), HIDUserActionPolicy.validFocusRole(role) else { return nil }
-        return role
+        if case .role(let role) = receiveFocusReply(fd: fd, deadline: deadline) { return role }
+        return nil
     }
 }

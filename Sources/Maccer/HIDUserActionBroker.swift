@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Carbon
 import Darwin
 import Foundation
 import MaccerCore
@@ -14,33 +15,40 @@ final class HIDUserActionBroker {
     private let source: DispatchSourceRead
     private let stateLock = NSLock()
     private var active = true
-    private var deletionInFlight = false
+    private var deletionInFlight: UUID?
+    private var cancelledDeletion: UUID?
     private let deletionQueue = DispatchQueue(label: "com.websterwh.maccer.finder-deletion", qos: .userInitiated)
-    private struct RequestKey: Hashable {
-        let rule: UUID
-        let purpose: HIDUserActionRequest.Purpose
-        let issuedAt: TimeInterval
-    }
-    // Owned by the serial listener queue. Reject repeated requests within
-    // the validity window; no key history or persistent event recording.
-    private var recent: Set<RequestKey> = []
-    private var claimedPeerToken: Data?
+    // Owned by the serial listener queue. Each new connection must supply
+    // exactly the next sequence from the same kernel-authenticated helper.
+    private var wireSession = HIDActionSession()
 
     private var isActive: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return active
     }
 
-    private func beginDeletion() -> Bool {
+    private func beginDeletion() -> UUID? {
         stateLock.lock(); defer { stateLock.unlock() }
-        guard active, !deletionInFlight else { return false }
-        deletionInFlight = true
-        return true
+        guard active, deletionInFlight == nil else { return nil }
+        let id = UUID()
+        deletionInFlight = id
+        cancelledDeletion = nil
+        return id
     }
 
-    private func endDeletion() {
+    private func cancelDeletion() {
         stateLock.lock(); defer { stateLock.unlock() }
-        deletionInFlight = false
+        cancelledDeletion = deletionInFlight
+    }
+
+    private func canContinueDeletion(_ id: UUID) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return active && deletionInFlight == id && cancelledDeletion != id
+    }
+
+    private func endDeletion(_ id: UUID) {
+        stateLock.lock(); defer { stateLock.unlock() }
+        if deletionInFlight == id { deletionInFlight = nil; cancelledDeletion = nil }
     }
 
     init(permit: HIDSessionPermit) throws {
@@ -77,102 +85,111 @@ final class HIDUserActionBroker {
         let fd = Darwin.accept(listener, nil, nil)
         guard fd >= 0 else { return }
         defer { close(fd) }
-        guard isActive, HIDActionSocket.configure(fd), let pid = permit.claimedHelperPID,
-              let token = HIDActionSocket.peerToken(fd, uid: 0, pid: pid),
-              claimedPeerToken == nil || claimedPeerToken == token,
-              let request = HIDActionSocket.receive(fd: fd, deadline: ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout)
-        else { return }
-        // AX reads and bounded socket IO run on this dedicated queue, not the
-        // native event tap's main run loop. The GUI action executor still
-        // dispatches actual application opening to the main queue.
-        claimedPeerToken = token
-        handle(request, fd: fd, peerPID: pid)
+        guard isActive, HIDActionSocket.configure(fd),
+              permit.authenticatedPeerToken(fd: fd) != nil,
+              let frame = HIDActionSocket.receiveFrame(fd: fd, deadline: ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout),
+              wireSession.accept(frame, now: ProcessInfo.processInfo.systemUptime),
+              permit.authenticatedHelperAlive else { return }
+        let deadline = frame.issuedAt + HIDActionSocket.timeout
+        switch frame.kind {
+        case .startup:
+            guard !IsSecureEventInputEnabled(), AXIsProcessTrusted() else { return }
+            _ = HIDActionSocket.write(fd, bytes: [1], deadline: deadline)
+        case .cancel:
+            cancelDeletion()
+            _ = HIDActionSocket.write(fd, bytes: [1], deadline: deadline)
+        case .request:
+            guard let request = frame.request else { return }
+            handle(request, fd: fd)
+        }
     }
 
-    private func handle(_ request: HIDUserActionRequest, fd: Int32, peerPID: pid_t) {
+    private func handle(_ request: HIDUserActionRequest, fd: Int32) {
         let deadline = request.issuedAt + HIDActionSocket.timeout
-        let now = ProcessInfo.processInfo.systemUptime
-        guard request.issuedAt.isFinite, request.issuedAt <= now, now < deadline,
-              isActive, permit.claimedHelperPID == peerPID,
+        func deny() { _ = HIDActionSocket.write(fd, bytes: [0], deadline: deadline) }
+        guard isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
+              AXIsProcessTrusted(), permit.registryIDs.contains(request.deviceID),
               let foreground = NSWorkspace.shared.frontmostApplication,
               let bundle = foreground.bundleIdentifier, request.processID == foreground.processIdentifier
-        else { return }
-        recent = recent.filter { now - $0.issuedAt <= HIDActionSocket.timeout }
-        let key = RequestKey(rule: request.ruleID, purpose: request.purpose, issuedAt: request.issuedAt)
-        guard recent.count < 128, recent.insert(key).inserted else { return }
+        else { deny(); return }
         let context = HIDApplicationContext(bundle: bundle, path: foreground.bundleURL?.path ?? "",
                                             capsLock: CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift),
                                             processID: foreground.processIdentifier)
-        func deny() { _ = HIDActionSocket.write(fd, bytes: [0], deadline: deadline) }
         if request.purpose == .focus {
             guard policy.authorizeFocus(request, current: context),
                   let role = FocusedElementRole.read(app: foreground),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground.processIdentifier,
-                  isActive, permit.claimedHelperPID == peerPID else { deny(); return }
+                  isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled() else { deny(); return }
             _ = HIDActionSocket.sendFocusRole(role, fd: fd, deadline: deadline)
             return
         }
         if request.purpose == .finderDeletion {
-            handleFinderDeletion(request, context: context, fd: fd, peerPID: peerPID, deadline: deadline)
+            handleFinderDeletion(request, context: context, fd: fd, deadline: deadline)
             return
         }
         guard let action = policy.authorize(request, current: context),
-              isActive, permit.claimedHelperPID == peerPID,
+              isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
               HIDActionSocket.write(fd, bytes: [1], deadline: deadline) else { deny(); return }
         // Only an acknowledged, current, fully scoped request reaches the
         // same unprivileged action executor used by the native backend.
         UserSessionActionExecutor.execute(action, valid: { [weak self] in
             guard let self else { return false }
-            return self.isActive && self.permit.claimedHelperPID == peerPID &&
+            return self.isActive && self.permit.authenticatedHelperAlive && !IsSecureEventInputEnabled() &&
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground.processIdentifier &&
                 ProcessInfo.processInfo.systemUptime < deadline
         })
     }
 
     private func handleFinderDeletion(_ request: HIDUserActionRequest, context: HIDApplicationContext,
-                                      fd: Int32, peerPID: pid_t, deadline: TimeInterval) {
+                                      fd: Int32, deadline: TimeInterval) {
         func deny() { _ = HIDActionSocket.write(fd, bytes: [0], deadline: deadline) }
         guard context.bundle == "com.apple.finder", let finderPID = context.processID,
-              beginDeletion() else { deny(); return }
+              let deletion = beginDeletion() else { deny(); return }
         var queued = false
-        defer { if !queued { endDeletion() } }
+        defer { if !queued { endDeletion(deletion) } }
         guard let first = FinderSelectionAuthority.capture(processID: finderPID, deadline: deadline),
               policy.authorizeFinderDeletion(request, current: context, focusRole: first.role),
               let transaction = try? FinderDeletionTransaction(selection: first.urls),
               transaction.stillMatchesSelection(first.urls),
-              isActive, permit.claimedHelperPID == peerPID,
+              isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
               HIDActionSocket.write(fd, bytes: [2], deadline: deadline),
               HIDActionSocket.read(fd, count: 1, deadline: deadline) == [3],
-              let second = FinderSelectionAuthority.capture(processID: finderPID, deadline: deadline),
-              first.matches(second), transaction.stillMatchesSelection(second.urls),
-              policy.authorizeFinderDeletion(request, current: context, focusRole: second.role),
-              isActive, permit.claimedHelperPID == peerPID,
+              isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
               HIDActionSocket.write(fd, bytes: [1], deadline: deadline) else { deny(); return }
         // The exact rule and selected inodes are now bound to a committed
         // request. Never invoke its original shell string. Do filesystem
-        // work outside the input callback, with a fresh selection check
+        // work outside the input callback. A second full dual-source read
+        // happens immediately on the deletion queue, not while input waits,
+        // with an additional fresh selection check
         // before staging and cancellation on session or foreground loss.
         queued = true
         deletionQueue.async { [weak self] in
             guard let self else { return }
-            defer { self.endDeletion() }
-            let startDeadline = deadline + 0.080
-            guard self.isActive, self.permit.claimedHelperPID == peerPID,
+            defer { self.endDeletion(deletion) }
+            let startDeadline = deadline + 0.160
+            guard self.canContinueDeletion(deletion), self.permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
                   let latest = FinderSelectionAuthority.capture(processID: finderPID, deadline: startDeadline),
-                  second.matches(latest), transaction.stillMatchesSelection(latest.urls),
+                  first.matches(latest), transaction.stillMatchesSelection(latest.urls),
                   ProcessInfo.processInfo.systemUptime < startDeadline else { return }
             let operationDeadline = ProcessInfo.processInfo.systemUptime + 2
             var lastCheck: TimeInterval = -.infinity
             var allowed = false
-            let result = transaction.execute {
+            let result = transaction.execute(preStageAuthorized: {
+                let freshDeadline = min(operationDeadline, ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout)
+                guard self.canContinueDeletion(deletion), self.permit.authenticatedHelperAlive,
+                      !IsSecureEventInputEnabled(),
+                      let fresh = FinderSelectionAuthority.capture(processID: finderPID, deadline: freshDeadline),
+                      latest.matches(fresh), transaction.stillMatchesSelection(fresh.urls) else { return false }
+                return self.canContinueDeletion(deletion) && self.permit.authenticatedHelperAlive
+            }) {
                 let now = ProcessInfo.processInfo.systemUptime
-                guard self.isActive, now < operationDeadline else { return false }
+                guard self.canContinueDeletion(deletion), now < operationDeadline else { return false }
                 // The manifest may contain many entries; avoid thousands
                 // of process/console IPC queries. Revocation is checked on
                 // every entry, foreground and process identity every 20ms.
                 if now - lastCheck >= 0.020 {
                     lastCheck = now
-                    allowed = self.permit.claimedHelperPID == peerPID &&
+                    allowed = self.permit.authenticatedHelperAlive && !IsSecureEventInputEnabled() && AXIsProcessTrusted() &&
                         NSWorkspace.shared.frontmostApplication?.processIdentifier == finderPID
                 }
                 return allowed
@@ -195,6 +212,7 @@ final class HIDUserActionBroker {
         stateLock.lock()
         guard active else { stateLock.unlock(); return }
         active = false
+        cancelledDeletion = deletionInFlight
         stateLock.unlock()
         source.cancel()
     }
@@ -212,15 +230,36 @@ enum FocusedElementRole {
         guard AXUIElementCopyAttributeValue(ax, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
         let element = unsafeBitCast(focused, to: AXUIElement.self)
+        var focusedPID: pid_t = -1
+        guard AXUIElementGetPid(element, &focusedPID) == .success,
+              focusedPID == app.processIdentifier else { return nil }
         AXUIElementSetMessagingTimeout(element, 0.015)
         var role: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
               let name = role as? String, HIDUserActionPolicy.validFocusRole(name) else { return nil }
-        if name == "AXComboBox" || name == "AXSearchField" { return "AXTextEditable" }
+        // Protected fields can expose AXSecureTextField as the role rather
+        // than AXTextField with a secure subrole. The existing rule matcher
+        // treats AXText* as editable, so normalize both representations.
+        if name == "AXComboBox" || name == "AXSearchField" || name == "AXSecureTextField" ||
+            name.hasPrefix("AXText") { return "AXTextEditable" }
+        var subrole: CFTypeRef?
+        let subroleResult = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+        if subroleResult == .success {
+            guard let subrole = subrole as? String else { return nil }
+            if subrole == "AXSecureTextField" || subrole.hasPrefix("AXText") { return "AXTextEditable" }
+        } else if subroleResult != .attributeUnsupported && subroleResult != .noValue {
+            return nil
+        }
         var settable: DarwinBoolean = false
         let result = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable)
         guard result == .success || result == .attributeUnsupported || result == .noValue else { return nil }
-        return result == .success && settable.boolValue ? "AXTextEditable" : name
+        if result == .success && settable.boolValue { return "AXTextEditable" }
+        var latest: CFTypeRef?
+        guard !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              AXUIElementCopyAttributeValue(ax, kAXFocusedUIElementAttribute as CFString, &latest) == .success,
+              let latest, CFGetTypeID(latest) == AXUIElementGetTypeID(), CFEqual(focused, latest) else { return nil }
+        return name
     }
 }
 

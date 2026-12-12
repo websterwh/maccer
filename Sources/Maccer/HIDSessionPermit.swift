@@ -15,6 +15,7 @@ final class HIDSessionPermit {
     let rulesDigest: String
     let scopeData: Data
     let scopeDigest: String
+    let registryIDs: Set<UInt64>
     private let url: URL
     private let stateLock = NSLock()
     private var descriptor: Int32 = -1
@@ -24,11 +25,23 @@ final class HIDSessionPermit {
     private var authorizedDevice: dev_t = 0
     private var authorizedInode: ino_t = 0
     private var authorizedAuditSession: au_asid_t = 0
+    private struct ProcessIdentity: Equatable {
+        let pid: pid_t
+        let startSeconds: Int64
+        let startMicroseconds: Int32
+    }
+    private struct AuthenticatedHelper {
+        let process: ProcessIdentity
+        let pidVersion: Int32
+        let auditToken: Data
+    }
+    private var authenticatedHelper: AuthenticatedHelper?
 
     init(registryIDs: [UInt64], rulesURL: URL, scope: ApplicationScope? = nil) throws {
         guard (1...4).contains(registryIDs.count), registryIDs.allSatisfy({ $0 != 0 }),
               Set(registryIDs).count == registryIDs.count,
               let scope else { throw CocoaError(.fileWriteInvalidFileName) }
+        self.registryIDs = Set(registryIDs)
 
         var audit = auditinfo_addr()
         let session = CGSessionCopyCurrentDictionary() as NSDictionary?
@@ -111,13 +124,10 @@ final class HIDSessionPermit {
         return data
     }
 
-    /// The verified, live privileged helper for this *exact* one-use claim.
-    /// Compare this PID with the kernel LOCAL_PEERPID from each broker socket
-    /// before accepting a request. Returning nil fails closed on expiry,
-    /// process exit, PID reuse, session changes or file tampering.
-    var claimedHelperPID: pid_t? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
+    /// The record is written in two stages by the helper: first its fixed
+    /// width PID, then the claim marker. Read both from our original FD.
+    /// No process metadata or socket contents can replace these checks.
+    private func claimedProcessLocked() -> ProcessIdentity? {
         guard descriptor >= 0, issuedRecord.count > 1,
               clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < expiresAt else { return nil }
         var currentAudit = auditinfo_addr()
@@ -146,29 +156,144 @@ final class HIDSessionPermit {
         guard pidDigits.allSatisfy({ (48...57).contains($0) }),
               let parsed = Int32(String(decoding: pidDigits, as: UTF8.self)), parsed > 0 else { return nil }
 
-        // Cross-UID BSD process information may be denied to the GUI app.
-        // When available, verify it; the broker independently requires the
-        // kernel-authenticated root UID, claimed PID and peer audit token.
+        // sysctl(KERN_PROC_PID) returns start time and effective UID even
+        // when macOS denies proc_pidinfo for another user's root process.
+        // Keeping start time (including microseconds) prevents recycled PIDs
+        // from authenticating a new process on a previously consumed permit.
+        var system = kinfo_proc()
+        var length = MemoryLayout<kinfo_proc>.size
+        var query: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, parsed]
+        let lookup = query.withUnsafeMutableBufferPointer {
+            sysctl($0.baseAddress, u_int($0.count), &system, &length, nil, 0)
+        }
+        guard lookup == 0, length == MemoryLayout<kinfo_proc>.size,
+              system.kp_proc.p_pid == parsed,
+              system.kp_proc.p_stat != SZOMB,
+              system.kp_eproc.e_ucred.cr_uid == 0,
+              system.kp_proc.p_starttime.tv_sec >= issuedAtWallSeconds,
+              system.kp_proc.p_starttime.tv_sec <= UInt64(Date().timeIntervalSince1970) else { return nil }
+        let identity = ProcessIdentity(pid: parsed,
+                                       startSeconds: Int64(system.kp_proc.p_starttime.tv_sec),
+                                       startMicroseconds: Int32(system.kp_proc.p_starttime.tv_usec))
+        if let authenticatedHelper, authenticatedHelper.process != identity { return nil }
+
+        // BSD process details and executable paths are additional checks
+        // when available; neither is guaranteed readable across UIDs. The
+        // socket audit token below supplies the mandatory kernel identity.
         var process = proc_bsdinfo()
         let metadataSize = proc_pidinfo(parsed, PROC_PIDTBSDINFO, 0, &process,
                                         Int32(MemoryLayout<proc_bsdinfo>.size))
         if metadataSize == MemoryLayout<proc_bsdinfo>.size {
             guard process.pbi_pid == UInt32(parsed), process.pbi_uid == 0,
                   process.pbi_start_tvsec >= issuedAtWallSeconds,
-                  process.pbi_start_tvsec <= UInt64(Date().timeIntervalSince1970) else { return nil }
+                  process.pbi_start_tvsec == UInt64(identity.startSeconds),
+                  process.pbi_start_tvusec == UInt64(identity.startMicroseconds) else { return nil }
         }
         // Darwin's PROC_PIDPATHINFO_MAXSIZE macro is not imported into Swift.
         var processPath = [CChar](repeating: 0, count: 4096)
-        guard proc_pidpath(parsed, &processPath, UInt32(processPath.count)) > 0 else { return nil }
-        let expected = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/MaccerHIDPilot")
-            .resolvingSymlinksInPath().standardizedFileURL.path
-        let actual = URL(fileURLWithPath: String(cString: processPath))
-            .resolvingSymlinksInPath().standardizedFileURL.path
-        guard actual == expected else { return nil }
-        return parsed
+        if proc_pidpath(parsed, &processPath, UInt32(processPath.count)) > 0 {
+            let expected = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/MaccerHIDPilot")
+                .resolvingSymlinksInPath().standardizedFileURL.path
+            let actual = URL(fileURLWithPath: String(cString: processPath))
+                .resolvingSymlinksInPath().standardizedFileURL.path
+            guard actual == expected else { return nil }
+        }
+        return identity
+    }
+
+    /// Current verified claim PID. For *authorization* always additionally
+    /// authenticate the accepted socket with authenticatedPeerToken(fd:).
+    var claimedHelperPID: pid_t? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return claimedProcessLocked()?.pid
     }
 
     var isClaimed: Bool { claimedHelperPID != nil }
+
+    /// Kernel-authenticated root peer on this exact claimed permit. This
+    /// avoids proc_pidinfo's cross-UID access restrictions while requiring
+    /// the process generation, GUI audit session and login identity. A pinned
+    /// audit token must remain byte-identical across subsequent connections.
+    /// Returns nil after revocation, expiry or a changed process generation.
+    func authenticatedPeerToken(fd: Int32) -> Data? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let process = claimedProcessLocked() else { return nil }
+        var uid: uid_t = 0, gid: gid_t = 0
+        var peerPID: pid_t = 0
+        var pidLength = socklen_t(MemoryLayout<pid_t>.size)
+        var token = audit_token_t()
+        var tokenLength = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard getpeereid(fd, &uid, &gid) == 0, uid == 0,
+              getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &pidLength) == 0,
+              pidLength == MemoryLayout<pid_t>.size, peerPID == process.pid,
+              getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenLength) == 0,
+              tokenLength == MemoryLayout<audit_token_t>.size,
+              let credentials = Self.decodePeerToken(token),
+              credentials.pid == process.pid, credentials.pidVersion > 0,
+              credentials.effectiveUID == 0, credentials.auditUID == getuid(),
+              credentials.session == authorizedAuditSession else { return nil }
+        let data = withUnsafeBytes(of: token) { Data($0) }
+        if let authenticatedHelper {
+            guard authenticatedHelper.process == process,
+                  authenticatedHelper.pidVersion == credentials.pidVersion,
+                  authenticatedHelper.auditToken == data else { return nil }
+        } else {
+            authenticatedHelper = AuthenticatedHelper(process: process,
+                                                        pidVersion: credentials.pidVersion,
+                                                        auditToken: data)
+        }
+        return data
+    }
+
+    /// Only available after a successful peer handshake. The PID's complete
+    /// kernel process start time is checked again without relying on root
+    /// process metadata access; no socket is reopened.
+    var authenticatedHelperAlive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let authenticatedHelper else { return false }
+        return claimedProcessLocked() == authenticatedHelper.process
+    }
+
+    private struct PeerCredentials {
+        let pid: pid_t
+        let pidVersion: Int32
+        let effectiveUID: uid_t
+        let auditUID: uid_t
+        let session: au_asid_t
+    }
+
+    /// libbsm's token accessors are the supported way to interpret a kernel
+    /// audit token. Load dynamically because the Swift executable does not
+    /// otherwise link libbsm. Failure to resolve any accessor fails closed.
+    private static func decodePeerToken(_ token: audit_token_t) -> PeerCredentials? {
+        typealias PID = @convention(c) (audit_token_t) -> pid_t
+        typealias UID = @convention(c) (audit_token_t) -> uid_t
+        typealias ASID = @convention(c) (audit_token_t) -> au_asid_t
+        typealias Version = @convention(c) (audit_token_t) -> Int32
+        enum BSM {
+            static let library = dlopen("/usr/lib/libbsm.dylib", RTLD_NOW | RTLD_LOCAL)
+            static func symbol(_ name: String) -> UnsafeMutableRawPointer? {
+                guard let library else { return nil }
+                return name.withCString { dlsym(library, $0) }
+            }
+            static let pid = symbol("audit_token_to_pid")
+            static let version = symbol("audit_token_to_pidversion")
+            static let effectiveUID = symbol("audit_token_to_euid")
+            static let auditUID = symbol("audit_token_to_auid")
+            static let session = symbol("audit_token_to_asid")
+        }
+        guard let getPID = BSM.pid, let getVersion = BSM.version,
+              let getEUID = BSM.effectiveUID, let getAUID = BSM.auditUID,
+              let getSession = BSM.session else { return nil }
+        return PeerCredentials(pid: unsafeBitCast(getPID, to: PID.self)(token),
+                               pidVersion: unsafeBitCast(getVersion, to: Version.self)(token),
+                               effectiveUID: unsafeBitCast(getEUID, to: UID.self)(token),
+                               auditUID: unsafeBitCast(getAUID, to: UID.self)(token),
+                               session: unsafeBitCast(getSession, to: ASID.self)(token))
+    }
 
     /// Recovery-only signal. Unlike claimedHelperPID this deliberately does
     /// not require a live process: a failed/exited helper may have consumed

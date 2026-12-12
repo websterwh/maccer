@@ -77,12 +77,19 @@ public final class FinderDeletionTransaction {
                 fstat(stageFD, &opened) == 0 && Identity(info) == id && Identity(opened) == id
         }
         var recoveryURL: URL? {
-            stageName.map { url.deletingLastPathComponent().appendingPathComponent($0, isDirectory: true) }
+            if stageFD >= 0 {
+                var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+                if fcntl(stageFD, F_GETPATH, &path) == 0, let actual = String(validatingUTF8: path), !actual.isEmpty {
+                    return URL(fileURLWithPath: actual, isDirectory: true)
+                }
+            }
+            return stageName.map { url.deletingLastPathComponent().appendingPathComponent($0, isDirectory: true) }
         }
     }
 
     private let targets: [Target]
     private var consumed = false
+    private let executionLock = NSLock()
     public var urls: [URL] { targets.map(\.url) }
 
     public init(selection: [URL], home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
@@ -91,7 +98,21 @@ public final class FinderDeletionTransaction {
         defer { free(resolvedHome) }
         let homePath = String(cString: resolvedHome)
         guard homePath.hasPrefix("/"), homePath != "/" else { throw Failure.unsafe }
-        var paths = Set<String>()
+        // Protect home and every ancestor by filesystem identity as well as
+        // spelling. Case-insensitive volumes and alternate names must never
+        // turn the home directory itself into an eligible deletion target.
+        var protected = [Identity]()
+        var ancestor = URL(fileURLWithPath: homePath, isDirectory: true)
+        while true {
+            var info = stat()
+            guard stat(ancestor.path, &info) == 0 else { throw Failure.unsafe }
+            protected.append(Identity(info))
+            if ancestor.path == "/" { break }
+            let parent = ancestor.deletingLastPathComponent()
+            guard parent.path != ancestor.path else { throw Failure.unsafe }
+            ancestor = parent
+        }
+        var paths = Set<Data>()
         for url in selection {
             let path = url.path
             let components = path.split(separator: "/", omittingEmptySubsequences: false)
@@ -99,13 +120,17 @@ public final class FinderDeletionTransaction {
                   path.hasPrefix("/"), path != "/", !path.utf8.contains(0),
                   components.first == "", components.dropFirst().allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
                   path != homePath, path != home.path,
-                  !homePath.hasPrefix(path + "/"), paths.insert(path).inserted else { throw Failure.unsafe }
+                  !homePath.hasPrefix(path + "/"),
+                  let bytes = FinderSelectionAuthority.localPathBytes(url), paths.insert(bytes).inserted else { throw Failure.unsafe }
         }
         // A parent and descendant must not be staged or deleted separately.
-        for path in paths where paths.contains(where: { $0 != path && path.hasPrefix($0 + "/") }) {
+        for path in paths where paths.contains(where: { $0 != path && path.starts(with: $0 + Data([47])) }) {
             throw Failure.unsafe
         }
-        targets = try selection.map(Self.pin)
+        let pinned = try selection.map(Self.pin)
+        guard pinned.allSatisfy({ !protected.contains($0.identity) }),
+              pinned.indices.allSatisfy({ i in !pinned[..<i].contains { $0.identity == pinned[i].identity } }) else { throw Failure.unsafe }
+        targets = pinned
     }
 
     public enum Failure: Error { case unsafe, changed, inaccessible }
@@ -144,7 +169,7 @@ public final class FinderDeletionTransaction {
     /// Recheck all identities before taking any action. A renamed/replaced
     /// path cannot redirect a deletion to a different inode.
     public func stillMatchesSelection(_ selection: [URL]) -> Bool {
-        guard selection.count == targets.count, Set(selection.map(\.path)) == Set(targets.map { $0.url.path }) else { return false }
+        guard FinderSelectionAuthority.sameFileURLs(selection, targets.map(\.url)) else { return false }
         return targets.allSatisfy { $0.matchesOriginalPath() }
     }
 
@@ -160,18 +185,21 @@ public final class FinderDeletionTransaction {
         target.stageIdentity = Identity(info)
         guard target.stageNameMatches(),
               target.matches(target.parent, target.leaf),
-              renameatx_np(target.parent, target.leaf, target.stageFD, "item", UInt32(RENAME_EXCL)) == 0 else { return false }
+              renameatx_np(target.parent, target.leaf, target.stageFD, target.leaf, UInt32(RENAME_EXCL)) == 0 else { return false }
         target.staged = true
+        // Retain the original basename in the private directory, so a crash
+        // leaves a manually recoverable item without an external path log.
         // Even if the source path was exchanged between check and rename,
         // nothing is deleted until the moved object matches the pinned inode.
-        return target.matches(target.stageFD, "item")
+        return target.matches(target.stageFD, target.leaf)
     }
 
     private func recover(_ target: Target) -> URL? {
         guard let name = target.stageName else { return nil }
         if target.staged {
             // Never overwrite a new file at the original location.
-            guard renameatx_np(target.stageFD, "item", target.parent, target.leaf, UInt32(RENAME_EXCL)) == 0 else {
+            guard target.matches(target.stageFD, target.leaf),
+                  renameatx_np(target.stageFD, target.leaf, target.parent, target.leaf, UInt32(RENAME_EXCL)) == 0 else {
                 return target.recoveryURL
             }
             target.staged = false
@@ -231,6 +259,23 @@ public final class FinderDeletionTransaction {
         return Tree(identity: id, children: children)
     }
 
+    /// Preflight every staged subtree before removing any item. Detect
+    /// changes since the initial manifest, not merely the root inode.
+    private static func validate(parent: Int32, name: String, tree: Tree, valid: () -> Bool) -> Bool {
+        guard valid(), identity(at: parent, name: name) == tree.identity else { return false }
+        guard let children = tree.children else { return true }
+        let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var actual = stat()
+        guard fstat(fd, &actual) == 0, Identity(actual) == tree.identity,
+              entries(fd) == Set(children.keys) else { return false }
+        for (child, node) in children {
+            guard validate(parent: fd, name: child, tree: node, valid: valid) else { return false }
+        }
+        return entries(fd) == Set(children.keys)
+    }
+
     private static func purge(parent: Int32, name: String, tree: Tree, valid: () -> Bool) -> Bool {
         guard valid(), identity(at: parent, name: name) == tree.identity else { return false }
         guard let children = tree.children else {
@@ -254,11 +299,16 @@ public final class FinderDeletionTransaction {
     /// stage and every purge, restore all surviving items on failure, and
     /// never retry automatically. Recursion uses a bounded inode manifest,
     /// descriptor-relative operations, no symlink traversal or mount crossing.
-    public func execute(stillAuthorized: () -> Bool) -> Result {
-        guard !consumed, getuid() != 0, geteuid() == getuid() else {
+    public func execute(preStageAuthorized: () -> Bool = { true }, stillAuthorized: () -> Bool) -> Result {
+        // A transaction is strictly single-use even when called by racing
+        // workers. The lock protects only admission, never filesystem work.
+        executionLock.lock()
+        let allowed = !consumed && getuid() != 0 && geteuid() == getuid()
+        if allowed { consumed = true }
+        executionLock.unlock()
+        guard allowed else {
             return Result(removed: 0, completed: false, recoveryDirectories: [])
         }
-        consumed = true
         var removed = 0
         func failure() -> Result {
             Result(removed: removed, completed: false, recoveryDirectories: targets.reversed().compactMap(recover))
@@ -271,14 +321,22 @@ public final class FinderDeletionTransaction {
                   tree.identity == target.identity else { return failure() }
             target.tree = tree
         }
+        // Scanning a large directory may outlive the selection that initiated
+        // it. Obtain fresh authority immediately before the first rename.
+        guard stillAuthorized(), preStageAuthorized(), stillAuthorized(),
+              targets.allSatisfy({ $0.matchesOriginalPath() }) else { return failure() }
         for target in targets {
             guard stillAuthorized(), stage(target) else { return failure() }
         }
         // Preflight the whole staged set before irreversible removal.
-        guard stillAuthorized(), targets.allSatisfy({ $0.stageNameMatches() && $0.matches($0.stageFD, "item") }) else { return failure() }
+        guard stillAuthorized(), targets.allSatisfy({ $0.stageNameMatches() && $0.matches($0.stageFD, $0.leaf) }) else { return failure() }
         for target in targets {
-            guard stillAuthorized(), target.stageNameMatches(), target.matches(target.stageFD, "item"), let tree = target.tree,
-                  Self.purge(parent: target.stageFD, name: "item", tree: tree, valid: stillAuthorized) else { return failure() }
+            guard let tree = target.tree,
+                  Self.validate(parent: target.stageFD, name: target.leaf, tree: tree, valid: stillAuthorized) else { return failure() }
+        }
+        for target in targets {
+            guard stillAuthorized(), target.stageNameMatches(), target.matches(target.stageFD, target.leaf), let tree = target.tree,
+                  Self.purge(parent: target.stageFD, name: target.leaf, tree: tree, valid: stillAuthorized) else { return failure() }
             target.staged = false
             removed += 1
         }

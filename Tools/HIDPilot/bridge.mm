@@ -18,6 +18,7 @@
 #include <vector>
 #include <filesystem>
 #include <csignal>
+#include <dlfcn.h>
 #include <cstdio>
 #include <memory>
 #include <thread>
@@ -34,6 +35,18 @@
 namespace {
 namespace service = pqrs::karabiner::driverkit::virtual_hid_device_service;
 namespace reports = pqrs::karabiner::driverkit::virtual_hid_device_driver::hid_report;
+
+bool secure_input_active_or_unknown() {
+    // Secure Event Input must not be intercepted by this privileged pilot.
+    // Resolve the public HIToolbox API at runtime so the helper does not need
+    // a new framework link dependency; missing API fails closed.
+    using Query = unsigned char (*)(void);
+    static Query query = [] {
+        void *library = dlopen("/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework/Versions/A/HIToolbox", RTLD_NOW | RTLD_LOCAL);
+        return library ? reinterpret_cast<Query>(dlsym(library, "IsSecureEventInputEnabled")) : nullptr;
+    }();
+    return !query || query() != 0;
+}
 std::atomic<bool> lost{false}, ready{false}, pointing_ready{false}, failed{false};
 bool needs_pointing = false;
 volatile std::sig_atomic_t interrupted = 0;
@@ -83,12 +96,15 @@ struct ForegroundContext {
     pid_t pid = -1;
     NSString *__strong identifier = nil;
     NSString *__strong path = nil;
+    std::chrono::steady_clock::time_point checked = std::chrono::steady_clock::time_point::min();
     bool read(NSString **bundle, NSString **bundle_path, bool refresh = false, bool allow_cached = false) {
-        if (allow_cached && pid > 0 && identifier.length) {
+        const auto now = std::chrono::steady_clock::now();
+        if (allow_cached && pid > 0 && identifier.length && now - checked < std::chrono::milliseconds(50)) {
             *bundle = identifier;
             *bundle_path = path;
             return true;
         }
+        checked = now;
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
         NSString *current = app.bundleIdentifier;
         if (protected_foreground(current) || app.processIdentifier <= 0) {
@@ -287,7 +303,8 @@ bool gui_console_authorized() {
         CFNumberGetValue(static_cast<CFNumberRef>(session_uid), kCFNumberSInt32Type, &graphical_uid) &&
         graphical_uid == static_cast<int32_t>(uid);
     CFRelease(session);
-    return valid && NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.length > 0;
+    return valid && !secure_input_active_or_unknown() &&
+           NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.length > 0;
 }
 struct BackendLease {
     int fd = -1;
@@ -532,7 +549,8 @@ bool other_remapper_active() {
 void removed(void *, IOReturn, void *) { lost = true; }
 void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef value) {
     auto *device = static_cast<Device *>(device_context);
-    if (!device || result != kIOReturnSuccess || !value || !ready || failed || lost || interrupted) { lost = true; return; }
+    if (!device || result != kIOReturnSuccess || !value || !ready || failed || lost || interrupted ||
+        secure_input_active_or_unknown()) { lost = true; return; }
     IOHIDElementRef element = IOHIDValueGetElement(value);
     const auto usage = IOHIDElementGetUsage(element);
     const auto v = IOHIDValueGetIntegerValue(value);
@@ -551,9 +569,14 @@ void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef 
         const bool plain_motion = (route == 5 || route == 6) && motion_context_needed &&
             !motion_context_needed(callback_context);
         if (!foreground.read(&bundle, &path, false, plain_motion)) { lost = true; return; }
+        const auto began = std::chrono::steady_clock::now();
         in_callback = true;
         callback(callback_context, device->id, route, (uint16_t)usage, v, bundle.UTF8String, path.UTF8String, (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0, foreground.pid);
         in_callback = false;
+        // The GUI broker has an 80ms request deadline. A slower synchronous
+        // callback cannot safely keep a seized physical device responsive.
+        if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(100) ||
+            secure_input_active_or_unknown()) lost = true;
     }
 }
 }
@@ -577,7 +600,8 @@ int32_t maccer_hid_permit_owner_pid(const uint64_t *wanted, size_t count,
 void maccer_hid_abort(void) { lost = true; }
 
 bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count, bool fn) {
-    if (!in_callback || !active || !ready || failed || lost || count > 32 || (count && !keys)) { lost = true; return false; }
+    if (!in_callback || !active || !ready || failed || lost || secure_input_active_or_unknown() ||
+        count > 32 || (count && !keys)) { lost = true; return false; }
     reports::keyboard_input report;
     for (unsigned bit = 0; bit < 8; ++bit) {
         if (modifiers & (1u << bit)) report.modifiers.insert(static_cast<reports::modifier>(1u << bit));
@@ -606,7 +630,8 @@ bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count, bool
 }
 
 bool maccer_hid_post_aux(int32_t route, const uint16_t *keys, size_t count) {
-    if (!in_callback || !active || !ready || failed || lost || count > 32 || (count && !keys)) { lost = true; return false; }
+    if (!in_callback || !active || !ready || failed || lost || secure_input_active_or_unknown() ||
+        count > 32 || (count && !keys)) { lost = true; return false; }
     if (route == 2) {
         reports::consumer_input report;
         for (size_t i=0; i<count; ++i) {
@@ -627,7 +652,8 @@ bool maccer_hid_post_aux(int32_t route, const uint16_t *keys, size_t count) {
     return true;
 }
 bool maccer_hid_post_pointer(uint32_t buttons, int8_t x, int8_t y, int8_t wheel, int8_t pan) {
-    if (!in_callback || !active || !ready || !pointing_ready || failed || lost) { lost = true; return false; }
+    if (!in_callback || !active || !ready || !pointing_ready || failed || lost ||
+        secure_input_active_or_unknown()) { lost = true; return false; }
     if (!report_budget.reserve(1)) return false;
     reports::pointing_input report;
     for (unsigned bit=0; bit<32; ++bit) if (buttons & (1u << bit)) report.buttons.insert(bit+1);
@@ -641,20 +667,33 @@ bool maccer_hid_post_pointer(uint32_t buttons, int8_t x, int8_t y, int8_t wheel,
 
 int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_token,
                    const char *rules_path_digest, const char *rules_data_digest, const char *scope_digest,
-                   void *context, MaccerHIDInput input, MaccerHIDTick tick, MaccerHIDMotionNeedsContext motion_needs_context) {
+                   void *context, MaccerHIDInput input, MaccerHIDTick tick,
+                   MaccerHIDMotionNeedsContext motion_needs_context, MaccerHIDAuthorizeStart authorize_start) {
     @autoreleasepool {
         if (geteuid() != 0 || !gui_console_authorized()) {
             std::fprintf(stderr, "The preview requires explicit administrator approval in the active graphical session.\n");
             return 3;
         }
+        // Covers authorization, broker handshake and device discovery as well
+        // as input capture. Even if a startup kernel call blocks, close all
+        // physical device handles by process exit within the 25s hard bound.
+        HardDeadline watchdog;
         SessionPermit permit;
         if (!permit.open_for(session_token, wanted, count, rules_path_digest, rules_data_digest, scope_digest)) {
             std::fprintf(stderr, "No live Maccer session authorization for these devices and rules.\n"); return 4;
         }
+        lost = false; ready = false; pointing_ready = false; failed = false; interrupted = 0; posted_fn = false;
+        report_budget = ReportBudget{};
         BackendLease lease;
-        if (!wanted || count == 0 || count > 4 || !input || !tick || !motion_needs_context || !lease.acquire() ||
+        if (!wanted || count == 0 || count > 4 || !input || !tick || !motion_needs_context ||
+            !authorize_start || !lease.acquire() ||
             !lease.valid() || !permit.claim()) {
             std::fprintf(stderr, "Could not claim exclusive authorization. No keyboard was seized.\n");
+            return 4;
+        }
+        if (!permit.valid() || !gui_console_authorized() || !authorize_start(context) ||
+            lost || interrupted || !permit.valid() || !lease.valid() || !gui_console_authorized()) {
+            std::fprintf(stderr, "User-session startup authentication failed. No input was opened.\n");
             return 4;
         }
         if (other_remapper_active() || karabiner_core_present()) {
@@ -686,9 +725,6 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             return 5;
         }
         // All selected interfaces have been resolved, but none opened yet.
-        HardDeadline watchdog;
-        lost = false; ready = false; pointing_ready = false; failed = false; interrupted = 0; posted_fn = false;
-        report_budget = ReportBudget{};
         std::signal(SIGINT, [](int){ interrupted = 1; });
         std::signal(SIGTERM, [](int){ interrupted = 1; });
         callback_context = context; callback = input; motion_context_needed = motion_needs_context;
@@ -705,6 +741,8 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         client->closed.connect([&] { failed = true; });
         client->error_occurred.connect([&](const auto&) { failed = true; });
         client->warning_reported.connect([&](const std::string&) { failed = true; });
+        client->driver_activated.connect([&](bool value) { if (!value && ready) failed = true; });
+        client->driver_connected.connect([&](bool value) { if (!value && ready) failed = true; });
         client->driver_version_mismatched.connect([&](bool mismatch) { if (mismatch) failed = true; });
         client->virtual_hid_keyboard_ready.connect([&](bool value) { if (!value && ready) lost = true; ready = value; });
         client->virtual_hid_pointing_ready.connect([&](bool value) { if (!value && pointing_ready) lost = true; pointing_ready = value; });
@@ -755,7 +793,8 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
                 }
                 if (!permit.valid() || !lease.valid()) { lost = true; break; }
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
-                if (interrupted || failed || lost || !ready || !permit.valid() || !lease.valid()) break;
+                if (interrupted || failed || lost || !ready || !permit.valid() || !lease.valid() ||
+                    secure_input_active_or_unknown()) { lost = true; break; }
                 if (std::chrono::steady_clock::now() < next_tick) continue;
                 next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
                 // Re-evaluate the foreground window on each tick. A stale
@@ -765,10 +804,13 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
                     NSString *bundle = nil, *path = nil;
                     if (!foreground.read(&bundle, &path, true)) { lost = true; }
                     else {
+                        const auto began = std::chrono::steady_clock::now();
                         in_callback = true;
                         tick(context, bundle.UTF8String, path.UTF8String,
                              (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskAlphaShift) != 0, foreground.pid);
                         in_callback = false;
+                        if (std::chrono::steady_clock::now() - began > std::chrono::milliseconds(100) ||
+                            secure_input_active_or_unknown()) lost = true;
                     }
                 }
             }
