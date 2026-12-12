@@ -12,7 +12,7 @@ trap 'rm -rf "$out"' EXIT
 swiftc -I "$bin" -o "$out/check" \
   "$bin"/MaccerCore.build/*.swift.o "$bin"/MaccerUserActions.build/*.swift.o \
   Sources/Maccer/HIDBackendLock.swift Sources/Maccer/HIDSessionPermit.swift \
-  Sources/Maccer/HIDUserActionBroker.swift Tools/HIDPilotTests/AuthorizationSmoke.swift
+  Sources/Maccer/HIDUserActionBroker.swift Sources/Maccer/GuardedFinderAction.swift Tools/HIDPilotTests/AuthorizationSmoke.swift
 "$out/check"
 swiftc -I "$bin" -o "$out/lifecycle" \
   "$bin"/MaccerCore.build/*.swift.o \

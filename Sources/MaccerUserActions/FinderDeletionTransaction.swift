@@ -28,11 +28,26 @@ public final class FinderDeletionTransaction {
         }
     }
 
+    /// Rename can change ctime, so a regular file's size and modification
+    /// timestamp are tracked independently of its stable inode identity.
+    /// This catches an edit to a selected file during a long scan or purge.
+    private struct FileRevision: Equatable {
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanos: Int
+        init(_ info: stat) {
+            size = info.st_size
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+        }
+    }
+
     private final class Tree {
         let identity: Identity
+        let fileRevision: FileRevision?
         let children: [String: Tree]?
-        init(identity: Identity, children: [String: Tree]? = nil) {
-            self.identity = identity; self.children = children
+        init(identity: Identity, fileRevision: FileRevision? = nil, children: [String: Tree]? = nil) {
+            self.identity = identity; self.fileRevision = fileRevision; self.children = children
         }
     }
 
@@ -69,6 +84,16 @@ public final class FinderDeletionTransaction {
             var a = stat(), b = stat()
             return fstat(parent, &a) == 0 && fstat(current.parent, &b) == 0 &&
                 Identity(a) == Identity(b) && matches(parent, leaf)
+        }
+        func parentStillAtOriginalPath() -> Bool {
+            // A pinned descriptor can remain valid after its directory was
+            // renamed. The original selected location must still lead to
+            // that descriptor before any irreversible removal.
+            guard let current = try? FinderDeletionTransaction.openParent(url) else { return false }
+            defer { close(current) }
+            var originalInfo = stat(), currentInfo = stat()
+            return fstat(parent, &originalInfo) == 0 && fstat(current, &currentInfo) == 0 &&
+                Identity(originalInfo) == Identity(currentInfo)
         }
         func stageNameMatches() -> Bool {
             guard let name = stageName, let id = stageIdentity else { return false }
@@ -135,21 +160,30 @@ public final class FinderDeletionTransaction {
 
     public enum Failure: Error { case unsafe, changed, inaccessible }
 
-    private static func pin(_ url: URL) throws -> Target {
+    private static func openParent(_ url: URL) throws -> Int32 {
         let components = url.pathComponents
-        guard components.count > 1, components[0] == "/", let leaf = components.last,
+        guard components.count > 1, components[0] == "/",
               components.dropFirst().allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") })
         else { throw Failure.unsafe }
         var parent = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parent >= 0 else { throw Failure.inaccessible }
-        var pinned: Int32 = -1
         var transfer = false
-        defer { if !transfer { if pinned >= 0 { close(pinned) }; close(parent) } }
+        defer { if !transfer { close(parent) } }
         for part in components.dropFirst().dropLast() {
             let next = openat(parent, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard next >= 0 else { throw Failure.inaccessible }
             close(parent); parent = next
         }
+        transfer = true
+        return parent
+    }
+
+    private static func pin(_ url: URL) throws -> Target {
+        guard let leaf = url.pathComponents.last else { throw Failure.unsafe }
+        let parent = try openParent(url)
+        var pinned: Int32 = -1
+        var transfer = false
+        defer { if !transfer { if pinned >= 0 { close(pinned) }; close(parent) } }
         var info = stat(), parentInfo = stat()
         guard fstatat(parent, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0, fstat(parent, &parentInfo) == 0,
               info.st_uid == getuid(), info.st_dev == parentInfo.st_dev,
@@ -198,10 +232,14 @@ public final class FinderDeletionTransaction {
         guard let name = target.stageName else { return nil }
         if target.staged {
             // Never overwrite a new file at the original location.
-            guard target.matches(target.stageFD, target.leaf),
+            guard target.stageNameMatches(),
+                  Self.identity(at: target.stageFD, name: target.leaf) != nil,
                   renameatx_np(target.stageFD, target.leaf, target.parent, target.leaf, UInt32(RENAME_EXCL)) == 0 else {
                 return target.recoveryURL
             }
+            // A source replaced between the last identity check and rename
+            // may have been staged unexpectedly. Restore it without ever
+            // deleting it; the pinned original remains outside the stage.
             target.staged = false
         }
         if target.stageNameMatches(), unlinkat(target.parent, name, AT_REMOVEDIR) == 0 {
@@ -210,7 +248,7 @@ public final class FinderDeletionTransaction {
         return target.recoveryURL
     }
 
-    private static func entries(_ directory: Int32) -> Set<String>? {
+    private static func entries(_ directory: Int32, valid: () -> Bool) -> Set<String>? {
         // Use a separately opened description, rather than dup (which would
         // share the directory's read offset with later validation passes).
         let scan = openat(directory, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -219,8 +257,11 @@ public final class FinderDeletionTransaction {
         defer { closedir(stream) }
         var names = Set<String>()
         while true {
+            // Readdir can enumerate tens of thousands of entries. Honor
+            // cancellation even while scanning a single directory.
+            guard valid() else { return nil }
             errno = 0
-            guard let entry = readdir(stream) else { return errno == 0 ? names : nil }
+            guard let entry = readdir(stream) else { return errno == 0 && valid() ? names : nil }
             let name = withUnsafePointer(to: &entry.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(validatingUTF8: $0) }
             }
@@ -237,62 +278,90 @@ public final class FinderDeletionTransaction {
         return Identity(info)
     }
 
+    private static func matches(parent: Int32, name: String, tree: Tree) -> Bool {
+        var info = stat()
+        guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              Identity(info) == tree.identity else { return false }
+        return tree.fileRevision == nil || FileRevision(info) == tree.fileRevision
+    }
+
     private static func scan(parent: Int32, name: String, device: dev_t, depth: Int,
                              budget: inout Int, valid: () -> Bool) -> Tree? {
+        var info = stat()
         guard valid(), depth <= 64, budget > 0,
-              let id = identity(at: parent, name: name), id.device == device, id.owner == getuid() else { return nil }
+              fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
+        let id = Identity(info)
+        guard id.device == device, id.owner == getuid() else { return nil }
         budget -= 1
-        if id.type == S_IFREG || id.type == S_IFLNK { return Tree(identity: id) }
+        if id.type == S_IFREG { return Tree(identity: id, fileRevision: FileRevision(info)) }
+        if id.type == S_IFLNK { return Tree(identity: id) }
         guard id.type == S_IFDIR else { return nil }
         let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var actual = stat()
-        guard fstat(fd, &actual) == 0, Identity(actual) == id, let names = entries(fd) else { return nil }
+        guard fstat(fd, &actual) == 0, Identity(actual) == id,
+              let names = entries(fd, valid: valid) else { return nil }
         var children: [String: Tree] = [:]
-        for child in names {
+        for child in names.sorted() {
             guard let node = scan(parent: fd, name: child, device: device, depth: depth + 1,
                                   budget: &budget, valid: valid) else { return nil }
             children[child] = node
         }
-        guard entries(fd) == names else { return nil }
+        guard entries(fd, valid: valid) == names else { return nil }
         return Tree(identity: id, children: children)
     }
 
     /// Preflight every staged subtree before removing any item. Detect
     /// changes since the initial manifest, not merely the root inode.
     private static func validate(parent: Int32, name: String, tree: Tree, valid: () -> Bool) -> Bool {
-        guard valid(), identity(at: parent, name: name) == tree.identity else { return false }
+        guard valid(), matches(parent: parent, name: name, tree: tree) else { return false }
         guard let children = tree.children else { return true }
         let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var actual = stat()
         guard fstat(fd, &actual) == 0, Identity(actual) == tree.identity,
-              entries(fd) == Set(children.keys) else { return false }
-        for (child, node) in children {
-            guard validate(parent: fd, name: child, tree: node, valid: valid) else { return false }
+              entries(fd, valid: valid) == Set(children.keys) else { return false }
+        for child in children.keys.sorted() {
+            guard let node = children[child],
+                  validate(parent: fd, name: child, tree: node, valid: valid) else { return false }
         }
-        return entries(fd) == Set(children.keys)
+        return entries(fd, valid: valid) == Set(children.keys)
+    }
+
+    /// Check revocation again after the final inode comparison. A callback can
+    /// revoke authority or swap a fixture entry while we are walking the tree;
+    /// a second identity read catches that change before the irreversible
+    /// unlink. POSIX has no atomic unlink-by-inode, so we also stay within the
+    /// already verified private stage and never follow links.
+    private static func removeVerified(parent: Int32, name: String, tree: Tree,
+                                       directory: Bool, valid: () -> Bool) -> Bool {
+        guard valid(), matches(parent: parent, name: name, tree: tree),
+              valid(), matches(parent: parent, name: name, tree: tree) else { return false }
+        return unlinkat(parent, name, directory ? AT_REMOVEDIR : 0) == 0
     }
 
     private static func purge(parent: Int32, name: String, tree: Tree, valid: () -> Bool) -> Bool {
-        guard valid(), identity(at: parent, name: name) == tree.identity else { return false }
+        guard valid(), matches(parent: parent, name: name, tree: tree) else { return false }
         guard let children = tree.children else {
             // unlinkat on a symlink removes the link itself, never its target.
-            return unlinkat(parent, name, 0) == 0
+            return removeVerified(parent: parent, name: name, tree: tree,
+                                  directory: false, valid: valid)
         }
         let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return false }
         defer { close(fd) }
         var actual = stat()
         guard fstat(fd, &actual) == 0, Identity(actual) == tree.identity,
-              entries(fd) == Set(children.keys) else { return false }
-        for (child, node) in children {
-            guard purge(parent: fd, name: child, tree: node, valid: valid) else { return false }
+              entries(fd, valid: valid) == Set(children.keys) else { return false }
+        for child in children.keys.sorted() {
+            guard let node = children[child],
+                  purge(parent: fd, name: child, tree: node, valid: valid) else { return false }
         }
-        guard entries(fd)?.isEmpty == true, identity(at: parent, name: name) == tree.identity else { return false }
-        return unlinkat(parent, name, AT_REMOVEDIR) == 0
+        guard entries(fd, valid: valid)?.isEmpty == true else { return false }
+        return removeVerified(parent: parent, name: name, tree: tree,
+                              directory: true, valid: valid)
     }
 
     /// Staging is reversible; purge is not. Check cancellation before every
@@ -334,8 +403,18 @@ public final class FinderDeletionTransaction {
             guard let tree = target.tree,
                   Self.validate(parent: target.stageFD, name: target.leaf, tree: tree, valid: stillAuthorized) else { return failure() }
         }
+        // The initial Finder selection has been staged, so it is no longer
+        // possible to re-query that same selection. The mandatory live
+        // session/permission callback is checked immediately before the
+        // irreversible phase and once more at every individual unlink.
+        guard stillAuthorized(),
+              targets.allSatisfy({
+                  $0.parentStillAtOriginalPath() && $0.stageNameMatches() &&
+                  $0.matches($0.stageFD, $0.leaf)
+              }) else { return failure() }
         for target in targets {
-            guard stillAuthorized(), target.stageNameMatches(), target.matches(target.stageFD, target.leaf), let tree = target.tree,
+            guard stillAuthorized(), target.parentStillAtOriginalPath(),
+                  target.stageNameMatches(), target.matches(target.stageFD, target.leaf), let tree = target.tree,
                   Self.purge(parent: target.stageFD, name: target.leaf, tree: tree, valid: stillAuthorized) else { return failure() }
             target.staged = false
             removed += 1

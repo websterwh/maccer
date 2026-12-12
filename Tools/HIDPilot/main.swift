@@ -14,12 +14,27 @@ private final class BrokerTransport {
     let socketPath: String
     let owner: uid_t
     let appPID: pid_t
+    private let peerAuthority: BrokerPeerAuthority
     private var sequence: UInt64 = 0
     private(set) var failed = false
     private var pendingDeletionUntil: TimeInterval = 0
 
-    init(socketPath: String, owner: uid_t, appPID: pid_t) {
+    init?(socketPath: String, owner: uid_t, appPID: pid_t) {
+        guard let executable = BrokerPeerAuthority.bundledAppExecutable(),
+              let authority = BrokerPeerAuthority(
+                  owner: owner, appPID: appPID, expectedExecutable: executable,
+                  socketPath: socketPath) else { return nil }
         self.socketPath = socketPath; self.owner = owner; self.appPID = appPID
+        peerAuthority = authority
+    }
+
+    private func confirmed(_ fd: Int32) -> Bool {
+        guard peerAuthority.authenticate(fd: fd) else { failed = true; return false }
+        return true
+    }
+    private func continued() -> Bool {
+        guard peerAuthority.stillAuthenticated() else { failed = true; return false }
+        return true
     }
 
     private func connect(_ kind: HIDActionFrame.Kind, request: HIDUserActionRequest? = nil) -> (Int32, TimeInterval)? {
@@ -29,6 +44,7 @@ private final class BrokerTransport {
         let deadline = issuedAt + HIDActionSocket.timeout
         let fd = HIDActionSocket.connect(path: socketPath, uid: owner, pid: appPID, deadline: deadline)
         guard fd >= 0 else { failed = true; return nil }
+        guard confirmed(fd) else { close(fd); return nil }
         let frame = HIDActionFrame(kind: kind, sequence: sequence, issuedAt: issuedAt, request: request)
         guard HIDActionSocket.sendFrame(frame, fd: fd, deadline: deadline) else {
             close(fd); failed = true; return nil
@@ -39,7 +55,7 @@ private final class BrokerTransport {
     func startup() -> Bool {
         guard let (fd, deadline) = connect(.startup) else { return false }
         defer { close(fd) }
-        let ok = HIDActionSocket.read(fd, count: 1, deadline: deadline) == [1]
+        let ok = HIDActionSocket.read(fd, count: 1, deadline: deadline) == [1] && continued()
         if !ok { failed = true }
         return ok
     }
@@ -47,7 +63,9 @@ private final class BrokerTransport {
     func focus(_ request: HIDUserActionRequest) -> String? {
         guard let (fd, deadline) = connect(.request, request: request) else { return nil }
         defer { close(fd) }
-        switch HIDActionSocket.receiveFocusReply(fd: fd, deadline: deadline) {
+        let reply = HIDActionSocket.receiveFocusReply(fd: fd, deadline: deadline)
+        guard continued() else { return nil }
+        switch reply {
         case .role(let role): return role
         case .denied: return nil
         case .disconnected: failed = true; return nil
@@ -59,12 +77,14 @@ private final class BrokerTransport {
         defer { close(fd) }
         guard var reply = HIDActionSocket.read(fd, count: 1, deadline: deadline) else { failed = true; return false }
         if request.purpose == .finderDeletion && reply == [2] {
+            guard continued() else { return false }
             guard HIDActionSocket.write(fd, bytes: [3], deadline: deadline),
                   let committed = HIDActionSocket.read(fd, count: 1, deadline: deadline) else {
                 failed = true; return false
             }
             reply = committed
         }
+        guard continued() else { return false }
         guard reply == [1] || reply == [0] else { failed = true; return false }
         if request.purpose == .finderDeletion && reply == [1] {
             pendingDeletionUntil = ProcessInfo.processInfo.systemUptime + 3
@@ -81,7 +101,7 @@ private final class BrokerTransport {
         pendingDeletionUntil = 0
         guard let (fd, deadline) = connect(.cancel) else { return false }
         defer { close(fd) }
-        let ok = HIDActionSocket.read(fd, count: 1, deadline: deadline) == [1]
+        let ok = HIDActionSocket.read(fd, count: 1, deadline: deadline) == [1] && continued()
         if !ok { failed = true }
         return ok
     }
@@ -90,8 +110,9 @@ private final class BrokerTransport {
 private final class Pilot {
     var router: HIDInputRouter
     let transport: BrokerTransport
-    init(rules: [RemapRule], scope: ApplicationScope, socketPath: String, owner: uid_t, appPID: pid_t) {
-        let transport = BrokerTransport(socketPath: socketPath, owner: owner, appPID: appPID)
+    init?(rules: [RemapRule], scope: ApplicationScope, socketPath: String, owner: uid_t, appPID: pid_t) {
+        guard let transport = BrokerTransport(
+            socketPath: socketPath, owner: owner, appPID: appPID) else { return nil }
         self.transport = transport
         router = HIDInputRouter(rules: rules, allowUserActions: true, allowFinderDeletion: true, scope: scope,
                                 focusResolver: { transport.focus($0) })
@@ -195,7 +216,11 @@ do {
         exit(4)
     }
     let socketPath = directory + "/actions.sock"
-    let pilot = Pilot(rules: loaded.rules, scope: scope, socketPath: socketPath, owner: owner, appPID: appPID)
+    guard let pilot = Pilot(rules: loaded.rules, scope: scope, socketPath: socketPath,
+                            owner: owner, appPID: appPID) else {
+        fputs("Broker identity could not be verified. No input was opened.\n", stderr)
+        exit(4)
+    }
     let result = ids.withUnsafeBufferPointer { selected in
         maccer_hid_run(selected.baseAddress, selected.count, args[4], pathDigest, loaded.digest, scopeDigest, Unmanaged.passUnretained(pilot).toOpaque(), { context, device, rawRoute, usage, value, bundle, path, capsLock, pid in
             guard let context else { maccer_hid_abort(); return }

@@ -14,6 +14,16 @@ public struct HIDUserActionRequest: Codable, Equatable {
     public let issuedAt: TimeInterval
     public let input: Stroke
     public let deviceID: UInt64
+
+    /// A focus proof may be consumed by exactly the immediately following
+    /// deletion request for the same physical event. It is not a reusable
+    /// application/focus cache, and never authorizes execution by itself.
+    public func isFinderFocusProof(for request: HIDUserActionRequest) -> Bool {
+        purpose == .focus && request.purpose == .finderDeletion &&
+            ruleID == request.ruleID && bundle == request.bundle && path == request.path &&
+            processID == request.processID && issuedAt == request.issuedAt &&
+            input == request.input && deviceID == request.deviceID
+    }
     public init(ruleID: UUID, context: HIDApplicationContext, issuedAt: TimeInterval, input: Stroke, deviceID: UInt64, purpose: Purpose = .action) {
         self.purpose = purpose
         self.ruleID = ruleID
@@ -147,6 +157,10 @@ public struct HIDUserActionPolicy {
               let current, let candidate = focusRules[request.ruleID],
               !current.path.isEmpty || !candidate.rule.conditions.contains(where: { !$0.paths.isEmpty }) else { return false }
         return candidate.matches(request.input, bundle: current.bundle, path: current.path, variable: { _ in "0" })
+    }
+
+    public func isFinderDeletionCandidate(_ ruleID: UUID) -> Bool {
+        finderDeletionRules[ruleID] != nil
     }
 
     public func authorizeFinderDeletion(_ request: HIDUserActionRequest, current: HIDApplicationContext?,

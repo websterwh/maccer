@@ -69,6 +69,10 @@ final class HIDFinderDeletionTests: XCTestCase {
 
     private func write(_ text: String, _ url: URL) throws { try Data(text.utf8).write(to: url) }
     private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+    private func inode(_ url: URL) -> ino_t? {
+        var info = stat()
+        return lstat(url.path, &info) == 0 ? info.st_ino : nil
+    }
     private func stages(_ parent: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil))?
             .filter { $0.lastPathComponent.hasPrefix(".maccer-delete-") } ?? []
@@ -198,6 +202,295 @@ final class HIDFinderDeletionTests: XCTestCase {
             XCTAssertEqual(result.removed, 0)
             XCTAssertEqual(try String(contentsOf: item, encoding: .utf8), "original")
             XCTAssertEqual(try String(contentsOf: dir.appendingPathComponent("new"), encoding: .utf8), "new")
+        }
+    }
+
+    func testCancellationDuringDirectoryEnumerationKeepsAllFixtureFiles() throws {
+        try fixture { root in
+            let directory = root.appendingPathComponent("selected", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            for index in 0..<120 {
+                try write("contents \(index)", directory.appendingPathComponent(String(format: "entry-%03d", index)))
+            }
+            let transaction = try FinderDeletionTransaction(selection: [directory])
+            var checks = 0
+            let result = transaction.execute {
+                checks += 1
+                // The cancellation happens before a large enumeration ends,
+                // even when its current directory has not changed.
+                return checks < 40
+            }
+            XCTAssertGreaterThanOrEqual(checks, 40)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertTrue(stages(root).isEmpty)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 120)
+        }
+    }
+
+    func testCancellationAtFinalPreUnlinkCheckpointRestoresStagedFile() throws {
+        try fixture { root in
+            let file = root.appendingPathComponent("selected")
+            try write("original", file)
+            let transaction = try FinderDeletionTransaction(selection: [file])
+            var stagedChecks = 0
+            let result = transaction.execute {
+                if !self.stages(root).isEmpty {
+                    stagedChecks += 1
+                    // A single-file purge reaches two final permission
+                    // checkpoints after comparing the staged inode.
+                    if stagedChecks == 7 { return false }
+                }
+                return true
+            }
+            XCTAssertGreaterThanOrEqual(stagedChecks, 7)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "original")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testReplacementAtFinalPreUnlinkCheckpointIsNeverPurged() throws {
+        try fixture { root in
+            let file = root.appendingPathComponent("selected")
+            let saved = root.appendingPathComponent("original saved outside staging")
+            try write("original", file)
+            let transaction = try FinderDeletionTransaction(selection: [file])
+            var stagedChecks = 0
+            var changed = false
+            let result = transaction.execute {
+                if let stage = self.stages(root).first {
+                    stagedChecks += 1
+                    if stagedChecks == 7 {
+                        let staged = stage.appendingPathComponent("selected")
+                        do {
+                            try FileManager.default.moveItem(at: staged, to: saved)
+                            try self.write("replacement", staged)
+                            changed = true
+                        } catch { return false }
+                    }
+                }
+                return true
+            }
+            XCTAssertTrue(changed)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "original")
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "replacement")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testSameInodeEditedAfterScanIsPreservedByRollback() throws {
+        try fixture { root in
+            let item = root.appendingPathComponent("selected")
+            try write("initial", item)
+            let before = try XCTUnwrap(inode(item))
+            let transaction = try FinderDeletionTransaction(selection: [item])
+            var edited = false
+            let result = transaction.execute(preStageAuthorized: {
+                do {
+                    try self.write("changed while still the selected inode", item)
+                    edited = true
+                    return true
+                } catch { return false }
+            }) { true }
+            XCTAssertTrue(edited)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(inode(item), before, "The fixture must edit bytes in the pinned inode")
+            XCTAssertEqual(try String(contentsOf: item, encoding: .utf8),
+                           "changed while still the selected inode")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testSameInodeEditedImmediatelyBeforeUnlinkIsNotDeleted() throws {
+        try fixture { root in
+            let item = root.appendingPathComponent("selected")
+            try write("initial", item)
+            let before = try XCTUnwrap(inode(item))
+            let transaction = try FinderDeletionTransaction(selection: [item])
+            var stagedChecks = 0
+            var edited = false
+            let result = transaction.execute {
+                if let stage = self.stages(root).first {
+                    stagedChecks += 1
+                    if stagedChecks == 7 {
+                        do {
+                            try self.write("edited on the same inode immediately before unlink",
+                                           stage.appendingPathComponent("selected"))
+                            edited = true
+                        } catch { return false }
+                    }
+                }
+                return true
+            }
+            XCTAssertTrue(edited)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(inode(item), before, "The staged file must retain its original inode")
+            XCTAssertEqual(try String(contentsOf: item, encoding: .utf8),
+                           "edited on the same inode immediately before unlink")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testPartialPurgeCancellationRollsBackSurvivingFixtureChildren() throws {
+        try fixture { root in
+            let directory = root.appendingPathComponent("selected", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            for name in ["a", "b", "c"] {
+                try write(name, directory.appendingPathComponent(name))
+            }
+            let transaction = try FinderDeletionTransaction(selection: [directory])
+            var cancelled = false
+            let result = transaction.execute {
+                if let stage = self.stages(root).first {
+                    let staged = stage.appendingPathComponent("selected", isDirectory: true)
+                    if !self.exists(staged.appendingPathComponent("a")) &&
+                       self.exists(staged.appendingPathComponent("b")) {
+                        cancelled = true
+                        return false
+                    }
+                }
+                return true
+            }
+            XCTAssertTrue(cancelled)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("b"), encoding: .utf8), "b")
+            XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("c"), encoding: .utf8), "c")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testSymlinkIntroducedAfterScanCannotRedirectFixturePurge() throws {
+        try fixture { root in
+            let directory = root.appendingPathComponent("selected", isDirectory: true)
+            let protected = root.appendingPathComponent("unselected")
+            try write("keep", protected)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            let child = directory.appendingPathComponent("child")
+            try write("initial", child)
+            let transaction = try FinderDeletionTransaction(selection: [directory])
+            let result = transaction.execute(preStageAuthorized: {
+                do {
+                    try FileManager.default.removeItem(at: child)
+                    try FileManager.default.createSymbolicLink(at: child, withDestinationURL: protected)
+                    return true
+                } catch { return false }
+            }) { true }
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: protected, encoding: .utf8), "keep")
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: child.path), protected.path)
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testParentReplacementAfterScanRejectsStalePinnedDirectory() throws {
+        try fixture { root in
+            let parent = root.appendingPathComponent("parent", isDirectory: true)
+            let renamed = root.appendingPathComponent("original parent", isDirectory: true)
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+            let item = parent.appendingPathComponent("selected")
+            try write("original", item)
+            let transaction = try FinderDeletionTransaction(selection: [item])
+            let result = transaction.execute(preStageAuthorized: {
+                do {
+                    try FileManager.default.moveItem(at: parent, to: renamed)
+                    try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+                    try self.write("replacement", item)
+                    return true
+                } catch { return false }
+            }) { true }
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: item, encoding: .utf8), "replacement")
+            XCTAssertEqual(try String(contentsOf: renamed.appendingPathComponent("selected"), encoding: .utf8), "original")
+            XCTAssertTrue(stages(parent).isEmpty)
+            XCTAssertTrue(stages(renamed).isEmpty)
+        }
+    }
+
+    func testParentRenamedAfterStagingAbortsBeforePurge() throws {
+        try fixture { root in
+            let parent = root.appendingPathComponent("parent", isDirectory: true)
+            let moved = root.appendingPathComponent("moved-parent", isDirectory: true)
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+            let selected = parent.appendingPathComponent("selected")
+            try write("pinned original", selected)
+            let transaction = try FinderDeletionTransaction(selection: [selected])
+            var stagedChecks = 0
+            var renamed = false
+            let result = transaction.execute {
+                if !self.stages(parent).isEmpty && !renamed {
+                    stagedChecks += 1
+                    if stagedChecks == 3 {
+                        do {
+                            try FileManager.default.moveItem(at: parent, to: moved)
+                            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+                            try self.write("unrelated replacement", selected)
+                            renamed = true
+                        } catch { return false }
+                    }
+                }
+                return true
+            }
+            XCTAssertTrue(renamed)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: selected, encoding: .utf8), "unrelated replacement")
+            XCTAssertEqual(try String(contentsOf: moved.appendingPathComponent("selected"), encoding: .utf8),
+                           "pinned original")
+            XCTAssertTrue(stages(parent).isEmpty)
+            XCTAssertTrue(stages(moved).isEmpty)
+        }
+    }
+
+    func testCancellationAfterFirstOfTwoStagesRollsBothBack() throws {
+        try fixture { root in
+            let a = root.appendingPathComponent("a")
+            let b = root.appendingPathComponent("b")
+            try write("original a", a)
+            try write("original b", b)
+            let transaction = try FinderDeletionTransaction(selection: [a, b])
+            var cancelled = false
+            let result = transaction.execute {
+                if self.stages(root).count == 1 && !self.exists(a) && self.exists(b) {
+                    cancelled = true
+                    return false
+                }
+                return true
+            }
+            XCTAssertTrue(cancelled)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: a, encoding: .utf8), "original a")
+            XCTAssertEqual(try String(contentsOf: b, encoding: .utf8), "original b")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testDirectoryDepthLimitRejectsBeforeStaging() throws {
+        try fixture { root in
+            let selected = root.appendingPathComponent("selected", isDirectory: true)
+            try FileManager.default.createDirectory(at: selected, withIntermediateDirectories: false)
+            var current = selected
+            for _ in 0..<66 {
+                current.appendPathComponent("d", isDirectory: true)
+                try FileManager.default.createDirectory(at: current, withIntermediateDirectories: false)
+            }
+            let last = current.appendingPathComponent("leaf")
+            try write("safe", last)
+            let transaction = try FinderDeletionTransaction(selection: [selected])
+            let result = transaction.execute { true }
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: last, encoding: .utf8), "safe")
+            XCTAssertTrue(stages(root).isEmpty)
         }
     }
 

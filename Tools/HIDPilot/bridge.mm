@@ -26,9 +26,11 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <pwd.h>
 #include <libproc.h>
 #include <bsm/audit.h>
+#include <optional>
 #include <pqrs/karabiner/driverkit/virtual_hid_device_service.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 
@@ -48,6 +50,10 @@ bool secure_input_active_or_unknown() {
     return !query || query() != 0;
 }
 std::atomic<bool> lost{false}, ready{false}, pointing_ready{false}, failed{false};
+// The readiness signal can lag behind a socket closure. Track the client's
+// actual connected/closed notifications independently so no stale ready bit
+// permits another asynchronous post after a known transport failure.
+std::atomic<bool> transport_connected{false};
 bool needs_pointing = false;
 volatile std::sig_atomic_t interrupted = 0;
 service::client *active = nullptr;
@@ -87,10 +93,17 @@ struct DispatcherProgress {
         attached = dispatcher && dispatcher->attach(object_id);
         return attached;
     }
-    bool observe(size_t reports) {
+    bool healthy() const {
         if (!attached) return false;
         const auto began = fence->submitted_ns.load(std::memory_order_acquire);
-        if (began && monotonic_ns() - began > max_dispatch_delay_ns) return false;
+        return !began || monotonic_ns() - began <= max_dispatch_delay_ns;
+    }
+    // Invoke only AFTER all reports in this batch have been queued to the
+    // SDK client. A fence inserted by reserve() would precede the final report
+    // instead of guaranteeing FIFO progress through it.
+    bool observe(size_t reports) {
+        if (!reports || !healthy()) return false;
+        const auto began = fence->submitted_ns.load(std::memory_order_acquire);
         since_marker += reports;
         if (since_marker < 32 || began) return true;
         since_marker = 0;
@@ -131,6 +144,26 @@ struct DispatcherProgress {
 };
 DispatcherProgress *live_dispatcher_progress = nullptr;
 
+// All synthetic report families must be made neutral *before* either device
+// is reset or terminated. The pinned SDK queues these calls FIFO on the same
+// dispatcher; its async Unix socket layer and DriverKit still have no
+// per-report delivery guarantee. Keep this template mock-testable without
+// opening a virtual or physical HID device.
+template <typename Client>
+void queue_neutral_shutdown(Client &client, bool keyboard, bool pointing) {
+    if (pointing) client.async_post_report(reports::pointing_input{});
+    if (keyboard) {
+        client.async_post_report(reports::keyboard_input{});
+        client.async_post_report(reports::consumer_input{});
+        client.async_post_report(reports::generic_desktop_input{});
+        client.async_post_report(reports::apple_vendor_top_case_input{});
+    }
+    if (pointing) client.async_virtual_hid_pointing_reset();
+    if (keyboard) client.async_virtual_hid_keyboard_reset();
+    if (pointing) client.async_virtual_hid_pointing_terminate();
+    if (keyboard) client.async_virtual_hid_keyboard_terminate();
+}
+
 // The pinned SDK accepts async_post_report into an internal dispatcher queue
 // and deliberately discards per-report errors; it offers no public backlog,
 // acknowledgement or flush operation. Never enqueue input without a finite
@@ -147,7 +180,7 @@ struct ReportBudget {
         const auto now = std::chrono::steady_clock::now();
         if (now - began >= std::chrono::milliseconds(100)) { began = now; window = 0; }
         if (amount == 0 || amount > max_window - window || amount > max_total - total ||
-            (live_dispatcher_progress && !live_dispatcher_progress->observe(amount))) {
+            (live_dispatcher_progress && !live_dispatcher_progress->healthy())) {
             lost = true;
             return false;
         }
@@ -157,6 +190,16 @@ struct ReportBudget {
     }
 };
 ReportBudget report_budget;
+
+bool reports_submitted(size_t amount) {
+    // The report(s) have already entered the SDK's FIFO dispatcher queue.
+    // Fail closed on local queue latency, without claiming daemon delivery.
+    if (live_dispatcher_progress && !live_dispatcher_progress->observe(amount)) {
+        lost = true;
+        return false;
+    }
+    return !lost.load();
+}
 
 bool protected_foreground(NSString *bundle) {
     return !bundle.length || [@[@"com.websterwh.maccer", @"com.apple.systempreferences", @"com.apple.SecurityAgent",
@@ -455,6 +498,40 @@ bool bundled_app_process(pid_t app_pid) {
     return std::filesystem::equivalent(expected, application_path, error) && !error;
 }
 
+// A record-lock holder PID alone is insufficient: its original owner might
+// exit and a different process eventually reuse that number. Bind the helper
+// to the original unprivileged GUI process *generation* using kernel process
+// birth time, and recheck on every permit validity query. No proc_pidinfo
+// visibility across UIDs is needed for this kernel identity lookup.
+struct ProcessGeneration {
+    pid_t pid;
+    uid_t uid;
+    int64_t start_seconds;
+    int32_t start_microseconds;
+
+    static std::optional<ProcessGeneration> capture(pid_t pid, uid_t uid) {
+        if (pid <= 0 || uid == 0) return std::nullopt;
+        struct kinfo_proc process {};
+        size_t length = sizeof(process);
+        int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+        if (sysctl(mib, 4, &process, &length, nullptr, 0) != 0 ||
+            length != sizeof(process) || process.kp_proc.p_pid != pid ||
+            process.kp_proc.p_stat == SZOMB ||
+            process.kp_eproc.e_ucred.cr_uid != uid ||
+            process.kp_eproc.e_pcred.p_ruid != uid ||
+            process.kp_proc.p_starttime.tv_sec <= 0) return std::nullopt;
+        return ProcessGeneration{pid, uid,
+                                 process.kp_proc.p_starttime.tv_sec,
+                                 static_cast<int32_t>(process.kp_proc.p_starttime.tv_usec)};
+    }
+
+    bool still_current() const {
+        const auto now = capture(pid, uid);
+        return now && now->start_seconds == start_seconds &&
+               now->start_microseconds == start_microseconds;
+    }
+};
+
 // The app locks the entire permit with a POSIX record lock, which identifies
 // its owning PID via F_GETLK. A token file locked by another user process is
 // insufficient. The separate flock serializes the helper's one-time claim.
@@ -469,6 +546,7 @@ struct SessionPermit {
     ino_t inode = 0;
     std::string path;
     std::string claimed_record;
+    std::optional<ProcessGeneration> app_generation;
 
     bool owner_lock_valid() const {
         struct flock owner {};
@@ -478,7 +556,8 @@ struct SessionPermit {
             owner.l_pid == app_pid;
     }
     bool valid() const {
-        if (fd < 0 || !owner_lock_valid()) return false;
+        if (fd < 0 || !owner_lock_valid() ||
+            !app_generation || !app_generation->still_current()) return false;
         struct stat info {}, named {};
         if (fstat(fd, &info) != 0 || lstat(path.c_str(), &named) != 0 ||
             info.st_uid != owner_uid || !S_ISREG(info.st_mode) ||
@@ -566,6 +645,8 @@ struct SessionPermit {
             claimed_session > INT32_MAX || !decimal_number(fields[5], expiry)) return false;
         app_pid = static_cast<pid_t>(claimed_pid);
         audit_session = static_cast<au_asid_t>(claimed_session);
+        app_generation = ProcessGeneration::capture(app_pid, uid);
+        if (!app_generation) return false;
         std::vector<uint64_t> requested(wanted, wanted + count);
         std::sort(requested.begin(), requested.end());
         std::string ids;
@@ -643,7 +724,8 @@ bool other_remapper_active() {
 void removed(void *, IOReturn, void *) { lost = true; }
 void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef value) {
     auto *device = static_cast<Device *>(device_context);
-    if (!device || result != kIOReturnSuccess || !value || !ready || failed || lost || interrupted ||
+    if (!device || result != kIOReturnSuccess || !value || !ready ||
+        !transport_connected || failed || lost || interrupted ||
         secure_input_active_or_unknown()) { lost = true; return; }
     IOHIDElementRef element = IOHIDValueGetElement(value);
     const auto usage = IOHIDElementGetUsage(element);
@@ -696,7 +778,8 @@ int32_t maccer_hid_permit_owner_pid(const uint64_t *wanted, size_t count,
 void maccer_hid_abort(void) { lost = true; }
 
 bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count, bool fn) {
-    if (!in_callback || !active || !ready || failed || lost || secure_input_active_or_unknown() ||
+    if (!in_callback || !active || !ready || !transport_connected || failed || lost ||
+        secure_input_active_or_unknown() ||
         !output_still_authorized(false) || count > 32 || (count && !keys)) { lost = true; return false; }
     reports::keyboard_input report;
     for (unsigned bit = 0; bit < 8; ++bit) {
@@ -722,11 +805,12 @@ bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count, bool
         active->async_post_report(neutral);
     }
     posted_fn = fn;
-    return true;
+    return reports_submitted(submissions);
 }
 
 bool maccer_hid_post_aux(int32_t route, const uint16_t *keys, size_t count) {
-    if (!in_callback || !active || !ready || failed || lost || secure_input_active_or_unknown() ||
+    if (!in_callback || !active || !ready || !transport_connected || failed || lost ||
+        secure_input_active_or_unknown() ||
         !output_still_authorized(false) || count > 32 || (count && !keys)) { lost = true; return false; }
     if (route == 2) {
         reports::consumer_input report;
@@ -745,10 +829,11 @@ bool maccer_hid_post_aux(int32_t route, const uint16_t *keys, size_t count) {
         if (!report_budget.reserve(1)) return false;
         active->async_post_report(report);
     } else { lost = true; return false; }
-    return true;
+    return reports_submitted(1);
 }
 bool maccer_hid_post_pointer(uint32_t buttons, int8_t x, int8_t y, int8_t wheel, int8_t pan) {
-    if (!in_callback || !active || !ready || !pointing_ready || failed || lost ||
+    if (!in_callback || !active || !ready || !pointing_ready || !transport_connected ||
+        failed || lost ||
         secure_input_active_or_unknown() ||
         !output_still_authorized(context_free_motion_callback && buttons == 0 &&
                                  last_pointer_buttons == 0 &&
@@ -764,7 +849,7 @@ bool maccer_hid_post_pointer(uint32_t buttons, int8_t x, int8_t y, int8_t wheel,
     report.horizontal_wheel = static_cast<uint8_t>(pan);
     active->async_post_report(report);
     last_pointer_buttons = buttons;
-    return true;
+    return reports_submitted(1);
 }
 
 int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_token,
@@ -784,7 +869,8 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         if (!permit.open_for(session_token, wanted, count, rules_path_digest, rules_data_digest, scope_digest)) {
             std::fprintf(stderr, "No live Maccer session authorization for these devices and rules.\n"); return 4;
         }
-        lost = false; ready = false; pointing_ready = false; failed = false; interrupted = 0;
+        lost = false; ready = false; pointing_ready = false; failed = false;
+        transport_connected = false; interrupted = 0;
         posted_fn = false; context_free_motion_callback = false;
         report_budget = ReportBudget{};
         BackendLease lease;
@@ -848,14 +934,15 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         active = client.get();
         auto *connection = client.get();
         client->connected.connect([connection] {
+            transport_connected = true;
             service::virtual_hid_keyboard_parameters params;
             connection->async_virtual_hid_keyboard_initialize(params);
             if (needs_pointing) connection->async_virtual_hid_pointing_initialize();
         });
-        client->connect_failed.connect([&](const auto&) { failed = true; });
-        client->closed.connect([&] { failed = true; });
-        client->error_occurred.connect([&](const auto&) { failed = true; });
-        client->warning_reported.connect([&](const std::string&) { failed = true; });
+        client->connect_failed.connect([&](const auto&) { transport_connected = false; failed = true; });
+        client->closed.connect([&] { transport_connected = false; failed = true; });
+        client->error_occurred.connect([&](const auto&) { transport_connected = false; failed = true; });
+        client->warning_reported.connect([&](const std::string&) { transport_connected = false; failed = true; });
         client->driver_activated.connect([&](bool value) { if (!value && ready) failed = true; });
         client->driver_connected.connect([&](bool value) { if (!value && ready) failed = true; });
         client->driver_version_mismatched.connect([&](bool mismatch) { if (mismatch) failed = true; });
@@ -866,7 +953,8 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         while ((!ready || (needs_pointing && !pointing_ready)) && !failed && !interrupted && std::chrono::steady_clock::now() < connect_deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         int result = 6;
-        bool all_ready = ready && (!needs_pointing || pointing_ready) && !failed && !lost && !interrupted;
+        bool all_ready = ready && transport_connected &&
+                         (!needs_pointing || pointing_ready) && !failed && !lost && !interrupted;
         // Preflight every device before seizing any. Then check again after
         // exclusive open, to narrow the race with a newly pressed key.
         for (auto &d : devices) {
@@ -874,12 +962,12 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             if (IOHIDDeviceOpen(d->ref, kIOHIDOptionsTypeNone) != kIOReturnSuccess) { all_ready = false; break; }
             bool released = no_keys_down(d->ref);
             IOHIDDeviceClose(d->ref, kIOHIDOptionsTypeNone);
-            all_ready = released && ready && !failed && !lost && !interrupted;
+            all_ready = released && ready && transport_connected && !failed && !lost && !interrupted;
         }
         if (all_ready && (!permit.valid() || !lease.valid() || !gui_console_authorized() ||
                           other_remapper_active() || karabiner_core_present())) all_ready = false;
         for (auto &d : devices) {
-            if (!all_ready || !ready || failed || lost || interrupted ||
+            if (!all_ready || !ready || !transport_connected || failed || lost || interrupted ||
                 !permit.valid() || !lease.valid() || !gui_console_authorized()) {
                 all_ready = false; break;
             }
@@ -891,13 +979,14 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             IOHIDDeviceScheduleWithRunLoop(d->ref, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
             d->scheduled = true;
         }
-        if (all_ready && !failed && !lost && ready && !interrupted &&
+        if (all_ready && !failed && !lost && ready && transport_connected && !interrupted &&
             permit.valid() && lease.valid() && gui_console_authorized()) {
             std::fprintf(stderr, "External keyboard preview active for at most 15 seconds.\n");
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             auto next_check = std::chrono::steady_clock::now();
             auto next_tick = std::chrono::steady_clock::now();
-            while (!interrupted && !failed && !lost && ready && std::chrono::steady_clock::now() < deadline) {
+            while (!interrupted && !failed && !lost && ready && transport_connected &&
+                   std::chrono::steady_clock::now() < deadline) {
                 if (std::chrono::steady_clock::now() >= next_check) {
                     // Detect newly competing engines and session changes.
                     std::set<uint64_t> inventory;
@@ -911,7 +1000,8 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
                 }
                 if (!permit.valid() || !lease.valid()) { lost = true; break; }
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
-                if (interrupted || failed || lost || !ready || !permit.valid() || !lease.valid() ||
+                if (interrupted || failed || lost || !ready || !transport_connected ||
+                    !permit.valid() || !lease.valid() ||
                     secure_input_active_or_unknown()) { lost = true; break; }
                 if (std::chrono::steady_clock::now() < next_tick) continue;
                 next_tick = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
@@ -932,7 +1022,7 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
                     }
                 }
             }
-            result = (lost || failed || !ready) ? 7 : 0;
+            result = (lost || failed || !ready || !transport_connected) ? 7 : 0;
         }
         // Always unwind the entire selected set, including partial startup.
         // Release physical ownership first so a failing output connection
@@ -946,22 +1036,10 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         if (ready || pointing_ready) {
             // Explicitly neutralize every report family, including buttons,
             // consumer/system controls, Fn and regular keys, on all exits.
-            // Follow with the SDK's reset/terminate requests in FIFO order.
+            // Neutralize all report families before any reset/terminate.
             // The SDK does not expose confirmation that a report reached the
             // driver; physical input was already released unconditionally.
-            if (pointing_ready) {
-                client->async_post_report(reports::pointing_input{});
-                client->async_virtual_hid_pointing_reset();
-                client->async_virtual_hid_pointing_terminate();
-            }
-            if (ready) {
-                client->async_post_report(reports::keyboard_input{});
-                client->async_post_report(reports::consumer_input{});
-                client->async_post_report(reports::generic_desktop_input{});
-                client->async_post_report(reports::apple_vendor_top_case_input{});
-                client->async_virtual_hid_keyboard_reset();
-                client->async_virtual_hid_keyboard_terminate();
-            }
+            queue_neutral_shutdown(*client, ready.load(), pointing_ready.load());
             posted_fn = false;
             // A FIFO barrier proves the local dispatcher processed all prior
             // submissions. The following short allowance is for asynchronous
@@ -971,6 +1049,7 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         }
         live_dispatcher_progress = nullptr;
         progress.stop();
+        transport_connected = false;
         // A delayed progress marker or connection error may surface while
         // the neutral/reset requests are being queued, after the capture loop
         // computed its provisional result.

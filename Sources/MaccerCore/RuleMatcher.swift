@@ -76,13 +76,24 @@ public struct OrderedRuleMatcher {
     }
 
     public func resolve(_ input: Stroke, bundle: String, path: String,
+                        guardedFocus: ((RemapRule) -> String?)? = nil,
                         variable: (String) -> String?) -> Resolution {
         var cache: [String: String] = [:]
         for candidate in index[key(input)] ?? [] where candidate.full.rule.matches(input) {
             if candidate.needsPath && path.isEmpty { return .unavailable }
             guard candidate.appOnly.matches(input, bundle: bundle, path: path, variable: { _ in "0" }) else { continue }
+            // A selection-sensitive action must have its own fresh authority,
+            // even if an earlier candidate already queried the focus role.
+            // Failure cannot expose a lower-priority rule.
+            let guardedRole: String?
+            if let guardedFocus, HIDFinderDeletionPolicy.supports(candidate.full.rule) {
+                guard let role = guardedFocus(candidate.full.rule),
+                      HIDUserActionPolicy.validFocusRole(role) else { return .unavailable }
+                guardedRole = role
+            } else { guardedRole = nil }
             var unavailable = false
             let matched = candidate.full.matches(input, bundle: bundle, path: path) { name in
+                if name == HIDUserActionPolicy.focusVariable, let guardedRole { return guardedRole }
                 if let value = cache[name] { return value }
                 guard !unavailable, let value = variable(name) else {
                     unavailable = true

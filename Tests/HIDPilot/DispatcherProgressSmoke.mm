@@ -8,6 +8,19 @@ extern "C" int32_t maccer_hid_classify(uint32_t, uint32_t, bool, int64_t, int64_
     return 0;
 }
 
+struct MockTransport {
+    std::vector<int> calls;
+    void async_post_report(const reports::pointing_input&) { calls.push_back(1); }
+    void async_post_report(const reports::keyboard_input&) { calls.push_back(2); }
+    void async_post_report(const reports::consumer_input&) { calls.push_back(3); }
+    void async_post_report(const reports::generic_desktop_input&) { calls.push_back(4); }
+    void async_post_report(const reports::apple_vendor_top_case_input&) { calls.push_back(5); }
+    void async_virtual_hid_pointing_reset() { calls.push_back(6); }
+    void async_virtual_hid_keyboard_reset() { calls.push_back(7); }
+    void async_virtual_hid_pointing_terminate() { calls.push_back(8); }
+    void async_virtual_hid_keyboard_terminate() { calls.push_back(9); }
+};
+
 int main() {
     using namespace std::chrono_literals;
     pqrs::dispatcher::extra::initialize_shared_dispatcher();
@@ -24,6 +37,57 @@ int main() {
         passed &= progress.observe(1);
         passed &= !lost.load();
         progress.stop();
+    }
+
+    // Real pinned shared-dispatcher FIFO: enqueue simulated SDK reports,
+    // place the progress fence AFTER the 32nd, 64th and 96th submissions,
+    // then prove all simulated reports were processed in original order.
+    {
+        lost = false;
+        auto dispatcher = pqrs::dispatcher::extra::get_shared_dispatcher();
+        auto client = pqrs::dispatcher::make_new_object_id();
+        passed &= dispatcher && dispatcher->attach(client);
+        DispatcherProgress progress;
+        passed &= progress.start();
+        std::vector<int> processed;
+        for (int i = 0; i < 96; ++i) {
+            passed &= dispatcher->enqueue(client, [&processed, i] {
+                processed.push_back(i);
+            });
+            if ((i + 1) % 32 == 0) passed &= progress.observe(32);
+        }
+        passed &= progress.drain_for(100ms);
+        passed &= processed.size() == 96;
+        for (int i = 0; i < static_cast<int>(processed.size()); ++i) {
+            passed &= processed[i] == i;
+        }
+        progress.stop();
+        dispatcher->detach(client);
+    }
+
+    // Kernel-process generation capture is read-only; reject the wrong UID
+    // while continuing to recognize this exact live unprivileged process.
+    {
+        const auto own = ProcessGeneration::capture(getpid(), getuid());
+        passed &= own && own->still_current();
+        passed &= !ProcessGeneration::capture(getpid(), getuid() + 1);
+        passed &= !ProcessGeneration::capture(-1, getuid());
+    }
+
+    // Exercise the actual shutdown helper with an output-collecting client.
+    // Both virtual report families must neutralize before either reset or
+    // terminate; no keyboard reset may overtake an outstanding pointer
+    // neutral report (and vice versa).
+    {
+        MockTransport both, keyboard, pointing, neither;
+        queue_neutral_shutdown(both, true, true);
+        queue_neutral_shutdown(keyboard, true, false);
+        queue_neutral_shutdown(pointing, false, true);
+        queue_neutral_shutdown(neither, false, false);
+        passed &= both.calls == std::vector<int>({1, 2, 3, 4, 5, 6, 7, 8, 9});
+        passed &= keyboard.calls == std::vector<int>({2, 3, 4, 5, 7, 9});
+        passed &= pointing.calls == std::vector<int>({1, 6, 8});
+        passed &= neither.calls.empty();
     }
 
     // Artificially stall the actual shared dispatcher and verify that the
@@ -49,6 +113,6 @@ int main() {
         std::fputs("FAIL: dispatcher FIFO/backpressure policy\n", stderr);
         return 1;
     }
-    std::puts("PASS: dispatcher progress and timed backpressure without HID access");
+    std::puts("PASS: dispatcher FIFO, bounded backpressure, exact neutral/reset/terminate ordering and process generation");
     return 0;
 }

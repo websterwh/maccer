@@ -15,12 +15,18 @@ final class HIDUserActionBroker {
     private let source: DispatchSourceRead
     private let stateLock = NSLock()
     private var active = true
-    private var deletionInFlight: UUID?
-    private var cancelledDeletion: UUID?
+    private let deletionOwner = UUID()
     private let deletionQueue = DispatchQueue(label: "com.websterwh.maccer.finder-deletion", qos: .userInitiated)
     // Owned by the serial listener queue. Each new connection must supply
     // exactly the next sequence from the same kernel-authenticated helper.
     private var wireSession = HIDActionSession()
+    private struct FocusProof {
+        let request: HIDUserActionRequest
+        let prepared: GuardedFinderAction.Prepared
+    }
+    // Listener-queue only. Cleared at the next authenticated frame, even if
+    // that frame is not a deletion. Never accepted for another input event.
+    private var pendingFinderProof: FocusProof?
 
     private var isActive: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -29,26 +35,21 @@ final class HIDUserActionBroker {
 
     private func beginDeletion() -> UUID? {
         stateLock.lock(); defer { stateLock.unlock() }
-        guard active, deletionInFlight == nil else { return nil }
-        let id = UUID()
-        deletionInFlight = id
-        cancelledDeletion = nil
-        return id
+        guard active else { return nil }
+        return GuardedFinderAction.admission.begin(owner: deletionOwner)
     }
 
     private func cancelDeletion() {
-        stateLock.lock(); defer { stateLock.unlock() }
-        cancelledDeletion = deletionInFlight
+        GuardedFinderAction.admission.cancel(owner: deletionOwner)
     }
 
     private func canContinueDeletion(_ id: UUID) -> Bool {
         stateLock.lock(); defer { stateLock.unlock() }
-        return active && deletionInFlight == id && cancelledDeletion != id
+        return active && GuardedFinderAction.admission.isCurrent(id)
     }
 
     private func endDeletion(_ id: UUID) {
-        stateLock.lock(); defer { stateLock.unlock() }
-        if deletionInFlight == id { deletionInFlight = nil; cancelledDeletion = nil }
+        GuardedFinderAction.admission.finish(id)
     }
 
     init(permit: HIDSessionPermit) throws {
@@ -91,6 +92,8 @@ final class HIDUserActionBroker {
               wireSession.accept(frame, now: ProcessInfo.processInfo.systemUptime),
               permit.authenticatedHelperAlive else { return }
         let deadline = frame.issuedAt + HIDActionSocket.timeout
+        let previousProof = pendingFinderProof
+        pendingFinderProof = nil
         switch frame.kind {
         case .startup:
             guard !IsSecureEventInputEnabled(), AXIsProcessTrusted() else { return }
@@ -100,11 +103,11 @@ final class HIDUserActionBroker {
             _ = HIDActionSocket.write(fd, bytes: [1], deadline: deadline)
         case .request:
             guard let request = frame.request else { return }
-            handle(request, fd: fd)
+            handle(request, fd: fd, previousProof: previousProof)
         }
     }
 
-    private func handle(_ request: HIDUserActionRequest, fd: Int32) {
+    private func handle(_ request: HIDUserActionRequest, fd: Int32, previousProof: FocusProof?) {
         let deadline = request.issuedAt + HIDActionSocket.timeout
         func deny() { _ = HIDActionSocket.write(fd, bytes: [0], deadline: deadline) }
         guard isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
@@ -116,15 +119,26 @@ final class HIDUserActionBroker {
                                             capsLock: CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift),
                                             processID: foreground.processIdentifier)
         if request.purpose == .focus {
-            guard policy.authorizeFocus(request, current: context),
-                  let role = FocusedElementRole.read(processID: foreground.processIdentifier, deadline: deadline - 0.008),
+            guard policy.authorizeFocus(request, current: context) else { deny(); return }
+            if policy.isFinderDeletionCandidate(request.ruleID) {
+                // Obtain the exact selection during the focus request, so
+                // the subsequent two-phase action need not repeat AX and
+                // Finder IPC within the same 80ms physical input deadline.
+                guard let prepared = GuardedFinderAction.prepare(processID: foreground.processIdentifier, deadline: deadline - 0.008),
+                      isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
+                      HIDActionSocket.sendFocusRole(prepared.snapshot.role, fd: fd, deadline: deadline) else { deny(); return }
+                pendingFinderProof = FocusProof(request: request, prepared: prepared)
+                return
+            }
+            guard let role = FocusedElementRole.read(processID: foreground.processIdentifier, deadline: deadline - 0.008),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground.processIdentifier,
                   isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled() else { deny(); return }
             _ = HIDActionSocket.sendFocusRole(role, fd: fd, deadline: deadline)
             return
         }
         if request.purpose == .finderDeletion {
-            handleFinderDeletion(request, context: context, fd: fd, deadline: deadline)
+            let prepared = previousProof.flatMap { $0.request.isFinderFocusProof(for: request) ? $0.prepared : nil }
+            handleFinderDeletion(request, context: context, fd: fd, deadline: deadline, preparedProof: prepared)
             return
         }
         guard let action = policy.authorize(request, current: context),
@@ -141,16 +155,15 @@ final class HIDUserActionBroker {
     }
 
     private func handleFinderDeletion(_ request: HIDUserActionRequest, context: HIDApplicationContext,
-                                      fd: Int32, deadline: TimeInterval) {
+                                      fd: Int32, deadline: TimeInterval, preparedProof: GuardedFinderAction.Prepared?) {
         func deny() { _ = HIDActionSocket.write(fd, bytes: [0], deadline: deadline) }
         guard context.bundle == "com.apple.finder", let finderPID = context.processID,
               let deletion = beginDeletion() else { deny(); return }
         var queued = false
         defer { if !queued { endDeletion(deletion) } }
-        guard let first = FinderSelectionAuthority.capture(processID: finderPID, deadline: deadline),
-              policy.authorizeFinderDeletion(request, current: context, focusRole: first.role),
-              let transaction = try? FinderDeletionTransaction(selection: first.urls),
-              transaction.stillMatchesSelection(first.urls),
+        guard let prepared = preparedProof ?? GuardedFinderAction.prepare(processID: finderPID, deadline: deadline),
+              prepared.snapshot.processID == finderPID,
+              policy.authorizeFinderDeletion(request, current: context, focusRole: prepared.snapshot.role),
               isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
               HIDActionSocket.write(fd, bytes: [2], deadline: deadline),
               HIDActionSocket.read(fd, count: 1, deadline: deadline) == [3],
@@ -164,46 +177,11 @@ final class HIDUserActionBroker {
         // before staging and cancellation on session or foreground loss.
         queued = true
         deletionQueue.async { [weak self] in
+            defer { GuardedFinderAction.admission.finish(deletion) }
             guard let self else { return }
-            defer { self.endDeletion(deletion) }
-            let startDeadline = deadline + 0.160
-            guard self.canContinueDeletion(deletion), self.permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
-                  let latest = FinderSelectionAuthority.capture(processID: finderPID, deadline: startDeadline),
-                  first.matches(latest), transaction.stillMatchesSelection(latest.urls),
-                  ProcessInfo.processInfo.systemUptime < startDeadline else { return }
-            let operationDeadline = ProcessInfo.processInfo.systemUptime + 2
-            var lastCheck: TimeInterval = -.infinity
-            var allowed = false
-            let result = transaction.execute(preStageAuthorized: {
-                let freshDeadline = min(operationDeadline, ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout)
-                guard self.canContinueDeletion(deletion), self.permit.authenticatedHelperAlive,
-                      !IsSecureEventInputEnabled(),
-                      let fresh = FinderSelectionAuthority.capture(processID: finderPID, deadline: freshDeadline),
-                      latest.matches(fresh), transaction.stillMatchesSelection(fresh.urls) else { return false }
-                return self.canContinueDeletion(deletion) && self.permit.authenticatedHelperAlive
-            }) {
-                let now = ProcessInfo.processInfo.systemUptime
-                guard self.canContinueDeletion(deletion), now < operationDeadline else { return false }
-                // The manifest may contain many entries; avoid thousands
-                // of process/console IPC queries. Revocation is checked on
-                // every entry, foreground and process identity every 20ms.
-                if now - lastCheck >= 0.020 {
-                    lastCheck = now
-                    allowed = self.permit.authenticatedHelperAlive && !IsSecureEventInputEnabled() && AXIsProcessTrusted() &&
-                        NSWorkspace.shared.frontmostApplication?.processIdentifier == finderPID
-                }
-                return allowed
-            }
-            if !result.recoveryDirectories.isEmpty {
-                // Only show this exceptional recovery notice if surviving
-                // data could not be restored without overwriting new files.
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "Finder deletion stopped"
-                    alert.informativeText = "Some surviving items could not be restored to their original names. Recover them from:\n" +
-                        result.recoveryDirectories.map(\.path).joined(separator: "\n")
-                    alert.runModal()
-                }
+            GuardedFinderAction.execute(prepared, startDeadline: deadline + 0.160,
+                                        sessionAuthorized: { self.permit.authenticatedHelperAlive }) {
+                self.canContinueDeletion(deletion)
             }
         }
     }
@@ -212,7 +190,7 @@ final class HIDUserActionBroker {
         stateLock.lock()
         guard active else { stateLock.unlock(); return }
         active = false
-        cancelledDeletion = deletionInFlight
+        GuardedFinderAction.admission.cancel(owner: deletionOwner)
         stateLock.unlock()
         source.cancel()
     }
@@ -293,7 +271,7 @@ enum UserSessionActionExecutor {
             let sleep = action.kind == "displaySleep"
             runProcess(executable: sleep ? "/usr/bin/pmset" : "/usr/bin/open",
                        arguments: sleep ? ["displaysleepnow"] : ["-a", "/System/Applications/Mission Control.app"], valid: valid)
-        } else if action.kind == "shell" {
+        } else if action.kind == "shell", action.value != HIDFinderDeletionPolicy.importedCommand {
             runProcess(executable: "/bin/sh", arguments: ["-c", action.value], valid: valid)
         }
     }

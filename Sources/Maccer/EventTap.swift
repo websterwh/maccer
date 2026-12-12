@@ -19,12 +19,17 @@ final class EventTap {
     private(set) var interrupted = false
     private var suspending = false
     var onInterrupted: (() -> Void)?
-    var menuTracking = false
+    var menuTracking = false {
+        didSet { if menuTracking { finderAction.cancel() } }
+    }
 
     func clearInterruption() { interrupted = false }
-    var scope = ApplicationScope(systemWide: false, identifiers: [])
+    var scope = ApplicationScope(systemWide: false, identifiers: []) {
+        didSet { finderAction.cancel() }
+    }
     var rules: [RemapRule] = [] {
         didSet {
+            finderAction.cancel()
             matcher = OrderedRuleMatcher(rules)
         }
     }
@@ -36,6 +41,8 @@ final class EventTap {
     }
     private let foregroundReader = BoundedFreshQuery<Foreground>(label: "com.websterwh.maccer.foreground", maximumWait: 0.025)
     private let permissionReader = BoundedFreshQuery<PermissionProbe>(label: "com.websterwh.maccer.permissions", maximumWait: 0.025)
+    private let finderAction = NativeFinderAction()
+    private var lastPhysicalFlags: UInt64 = 0
     private var variables: [String: String] = [:]
     private var port: CFMachPort?
     private let backendLock = HIDBackendLock()
@@ -45,7 +52,7 @@ final class EventTap {
     private var authorizedThisCallback = false
     private var callbackActive = false
     private var held: [Stroke: Held] = [:]
-    private var taps: [UInt16: (rule: RemapRule, start: TimeInterval, pending: CGEvent?)] = [:]
+    private var taps: [UInt16: (rule: RemapRule, start: TimeInterval, pending: CGEvent?, pid: pid_t)] = [:]
     private let marker = Int64(0x4D4143434552)
     private let syntheticSource = CGEventSource(stateID: .privateState)
     // Enable with MACCER_TAP_PROFILE=1 for aggregate, event-free timing in the
@@ -60,6 +67,7 @@ final class EventTap {
     }
     private struct PermissionProbe {
         let authorized: Bool
+        let foregroundMatches: Bool
         let timings: [(TimingPhase, UInt64)]
     }
     private struct TimingStats {
@@ -150,6 +158,7 @@ final class EventTap {
         }
         port = newPort
         source = newSource
+        lastPhysicalFlags = CGEventSource.flagsState(.hidSystemState).rawValue
         CFRunLoopAddSource(CFRunLoopGetMain(), newSource, .commonModes)
         CGEvent.tapEnable(tap: newPort, enable: true)
         guard let actual = installedMask(), actual & mask == mask else {
@@ -198,6 +207,7 @@ final class EventTap {
     }
 
     func stop() {
+        finderAction.cancel()
         let needsReset = port != nil || !held.isEmpty || !taps.isEmpty || remapper.isRemapping || !variables.isEmpty
         timingTimer?.invalidate()
         timingTimer = nil
@@ -224,6 +234,7 @@ final class EventTap {
     /// App changes cancel tap-alone actions. Replay only a deferred modifier
     /// which is still physically down; never execute a shortcut in the new app.
     func cancelDeferredModifiers() {
+        finderAction.cancel()
         guard !taps.isEmpty else { return }
         let mayPost = CGPreflightPostEventAccess()
         for (code, candidate) in taps where mayPost && !IsSecureEventInputEnabled() {
@@ -234,7 +245,26 @@ final class EventTap {
         taps.removeAll()
     }
 
+    /// Cancel synthetic keyboard holds when the owning application changes,
+    /// but remember their physical owners until the real key-up arrives.
+    /// Existing pointer gestures retain their normal release semantics.
+    func applicationContextChanged() {
+        cancelDeferredModifiers()
+        let keyboardHolds = held.filter { $0.key.kind == "key" && $0.value.output != nil }
+        guard !keyboardHolds.isEmpty else { return }
+        guard !IsSecureEventInputEnabled(), CGPreflightPostEventAccess() else {
+            stop()
+            return
+        }
+        let physicalFlags = CGEventSource.flagsState(.hidSystemState).rawValue
+        for (input, item) in keyboardHolds {
+            releaseChangedOutput(input: input, item: item, physicalFlags: physicalFlags, force: true)
+            held[input] = Held(output: nil, repeats: false)
+        }
+    }
+
     private func suspendForProtectedInput() {
+        finderAction.cancel()
         guard !suspending else { return }
         suspending = true
         if let port { CGEvent.tapEnable(tap: port, enable: false) }
@@ -246,13 +276,14 @@ final class EventTap {
         }
     }
 
-    private func authorizeConsumption(startedAt: TimeInterval) -> Bool {
+    private func authorizeConsumption(startedAt: TimeInterval, expectedPID: pid_t? = nil) -> Bool {
         guard !interrupted, !suspending, port != nil else { return false }
         if timed(.secureInput, { IsSecureEventInputEnabled() }) {
             suspendForProtectedInput()
             return false
         }
-        let authorized = authorizedThisCallback || timed(.authorization) {
+        var foregroundMatches = true
+        let authorized = (authorizedThisCallback && expectedPID == nil) || timed(.authorization) {
             let profile = timingEnabled
             let probe = permissionReader.read(deadline: startedAt + 0.075) { deadline in
                 var durations: [(TimingPhase, UInt64)] = []
@@ -266,10 +297,14 @@ final class EventTap {
                 let allowed = check(.accessibilityTrust) { AXIsProcessTrusted() } &&
                     check(.listenPermission) { CGPreflightListenEventAccess() } &&
                     check(.postPermission) { CGPreflightPostEventAccess() }
-                return PermissionProbe(authorized: allowed, timings: durations)
+                let matches = expectedPID.map { pid in
+                    check(.foreground) { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+                } ?? true
+                return PermissionProbe(authorized: allowed, foregroundMatches: matches, timings: durations)
             }
             if let probe {
                 for (phase, duration) in probe.timings { timing[phase, default: TimingStats()].record(duration) }
+                foregroundMatches = probe.foregroundMatches
             }
             return probe?.authorized == true
         }
@@ -280,9 +315,13 @@ final class EventTap {
         guard authorized,
               !interrupted, !suspending, port != nil,
               InputSafety.withinCallbackBudget(elapsed: ProcessInfo.processInfo.systemUptime - startedAt) else {
-            interrupt()
+            // A temporarily unavailable permission probe is not evidence of
+            // a permanently failed event tap. Release state and wait for
+            // neutral, authorized input before restarting it.
+            suspendForProtectedInput()
             return false
         }
+        guard foregroundMatches else { return false }
         // A single physical callback may replay a deferred modifier and then
         // consume the new shortcut. Reuse this check only inside that callback.
         authorizedThisCallback = true
@@ -311,8 +350,8 @@ final class EventTap {
         variables.removeAll()
     }
 
-    private func releaseChangedOutput(input: Stroke, item: Held, physicalFlags: UInt64) {
-        guard let output = item.output, InputSafety.needsSyntheticRelease(input: input, output: output),
+    private func releaseChangedOutput(input: Stroke, item: Held, physicalFlags: UInt64, force: Bool = false) {
+        guard let output = item.output, force || InputSafety.needsSyntheticRelease(input: input, output: output),
               let original = CGEvent(source: nil),
               let release = makeEvent(output, phase: .up, original: original) else { return }
         release.flags = CGEventFlags(rawValue: physicalFlags)
@@ -372,8 +411,9 @@ final class EventTap {
         }
     }
 
-    private func match(_ input: Stroke, app: Foreground?, startedAt: TimeInterval) -> OrderedRuleMatcher.Resolution {
-        matcher.resolve(input, bundle: app?.bundle ?? "", path: app?.path ?? "") { name in
+    private func match(_ input: Stroke, app: Foreground?, startedAt: TimeInterval,
+                       guardedFocus: ((RemapRule) -> String?)? = nil) -> OrderedRuleMatcher.Resolution {
+        matcher.resolve(input, bundle: app?.bundle ?? "", path: app?.path ?? "", guardedFocus: guardedFocus) { name in
             self.variable(name, app: app, deadline: startedAt + 0.055)
         }
     }
@@ -515,23 +555,24 @@ final class EventTap {
         }
         if isDown {
             flushTaps(proxy)
-            if enabled, !excludesRemapping(app),
+            if enabled, let app, !excludesRemapping(app),
                case .matched(let rule) = timed(.matching, {
                    match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app, startedAt: startedAt)
                }),
                !rule.alone.isEmpty {
-                guard authorizeConsumption(startedAt: startedAt) else { return event }
+                guard authorizeConsumption(startedAt: startedAt, expectedPID: app.pid) else { return event }
                 let pending = rule.actions.first?.lazy == true ? event.copy() : nil
-                taps[code] = (rule, ProcessInfo.processInfo.systemUptime, pending)
+                taps[code] = (rule, ProcessInfo.processInfo.systemUptime, pending, app.pid)
                 if pending != nil { return nil }
             }
         } else {
             let candidate = taps.removeValue(forKey: code)
             flushTaps(proxy)
             if let candidate {
-                let alone = enabled && !excludesRemapping(app) && ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout
+                let alone = enabled && !excludesRemapping(app) && app?.pid == candidate.pid &&
+                    ProcessInfo.processInfo.systemUptime - candidate.start <= candidate.rule.aloneTimeout
                 if alone {
-                    guard authorizeConsumption(startedAt: startedAt) else { return event }
+                    guard authorizeConsumption(startedAt: startedAt, expectedPID: candidate.pid) else { return event }
                     if proxy != nil {
                         // For non-lazy taps the physical release must arrive first.
                         if candidate.pending == nil { emit(event, proxy: proxy) }
@@ -551,6 +592,7 @@ final class EventTap {
     }
 
     private func interrupt() {
+        finderAction.cancel()
         guard !interrupted else { return }
         interrupted = true
         if let port { CGEvent.tapEnable(tap: port, enable: false) }
@@ -585,11 +627,24 @@ final class EventTap {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             // Do not repeatedly re-enable a tap the OS disabled. Let physical
             // input through and allow an explicit retry from the menu.
-            interrupt()
+            if IsSecureEventInputEnabled() { suspendForProtectedInput() }
+            else { interrupt() }
             return event
         }
         if interrupted || suspending { return event }
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
+        // Any later meaningful physical input invalidates the pending
+        // destructive transaction; normal key/modifier releases do not.
+        let flags = event.flags.rawValue
+        if type == .flagsChanged {
+            let relevant = Modifiers.all | Modifiers.sideMask
+            if (flags & relevant) & ~(lastPhysicalFlags & relevant) != 0 { finderAction.cancel() }
+            lastPhysicalFlags = flags
+        } else if type == .keyDown || type == .leftMouseDown || type == .rightMouseDown ||
+                    type == .otherMouseDown || type == .scrollWheel || type == .leftMouseDragged ||
+                    type == .rightMouseDragged || type == .otherMouseDragged {
+            finderAction.cancel()
+        }
         // A protected field may prevent the matching key-up from arriving.
         // Check Secure Input on every event while state is pending. Permission
         // preflights are needed only before consuming/posting, rather than on
@@ -666,14 +721,28 @@ final class EventTap {
         if excludesRemapping(app) {
             return event
         }
-        let matched = timed(.matching) { match(stroke, app: app, startedAt: startedAt) }
+        var preparedDeletion: GuardedFinderAction.Prepared?
+        let matched = timed(.matching) {
+            match(stroke, app: app, startedAt: startedAt, guardedFocus: { _ in
+                guard let app, app.bundle == "com.apple.finder" else { return nil }
+                let prepared = self.finderAction.prepare(processID: app.pid, deadline: startedAt + 0.055)
+                preparedDeletion = prepared
+                return prepared?.snapshot.role
+            })
+        }
         guard InputSafety.withinCallbackBudget(elapsed: ProcessInfo.processInfo.systemUptime - startedAt) else {
             interrupt()
             return event
         }
         if case .unavailable = matched { return event }
         if case .matched(let rule) = matched {
-            guard authorizeConsumption(startedAt: startedAt) else { return event }
+            guard let app, authorizeConsumption(startedAt: startedAt, expectedPID: app.pid) else { return event }
+            if HIDFinderDeletionPolicy.supports(rule) {
+                guard let preparedDeletion else { return event }
+                held[key] = Held(output: nil, repeats: false)
+                finderAction.submit(preparedDeletion, startedAt: startedAt)
+                return nil
+            }
             let extra = stroke.modifiers & ~rule.input.modifiers
             if rule.actions.count == 1, let output = rule.actions.first?.stroke {
                 var output = output
@@ -689,7 +758,7 @@ final class EventTap {
         }
 
         if stroke.kind == "mouse", stroke.code == 0, legacyClick,
-           authorizeConsumption(startedAt: startedAt),
+           authorizeConsumption(startedAt: startedAt, expectedPID: app?.pid),
            remapper.shouldRemap(.down, control: stroke.modifiers & Modifiers.control != 0,
                command: stroke.modifiers & Modifiers.command != 0, option: stroke.modifiers & Modifiers.option != 0,
                enabled: enabled, inScope: scope.contains(app?.bundle)) {

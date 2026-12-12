@@ -19,7 +19,7 @@ for arch in "${arches[@]}"; do
     -isystem "$sdk/include" -isystem "$sdk/vendor/vendor/include" \
     -c Tools/HIDPilot/bridge.mm -o "$out/$arch/bridge.o"
   swiftc -O -target "$arch-apple-macosx13.0" \
-    -import-objc-header Tools/HIDPilot/bridge.h Sources/MaccerCore/*.swift Tools/HIDPilot/main.swift \
+    -import-objc-header Tools/HIDPilot/bridge.h Sources/MaccerCore/*.swift Tools/HIDPilot/*.swift \
     "$out/$arch/bridge.o" "$out/$arch/pool.o" -lc++ -framework AppKit -framework IOKit \
     -framework CoreGraphics -framework SystemConfiguration -o "$out/$arch/MaccerHIDPilot"
   bins+=("$out/$arch/MaccerHIDPilot")

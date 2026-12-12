@@ -17,7 +17,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let ruleStore = RuleStore()
     private var settingsWindow: NSWindow?
     private var permissionRetry: Timer?
-    private var permissionAttempts = 0
     private let permissionSectionStart = NSMenuItem.separator()
     private let permissionSectionEnd = NSMenuItem.separator()
     private let permissionHelp = NSMenuItem(title: "Permissions", action: nil, keyEquivalent: "")
@@ -238,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.sleeping = false
                 self.updater.checkIfDue()
             }
-            self.tap.cancelDeferredModifiers()
+            self.tap.applicationContextChanged()
             self.checkPermissions()
         }
     }
@@ -248,32 +247,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if externalMode || !tap.enabled || tap.interrupted || sleeping || !sessionActive {
             tap.stop()
             permissionRetry?.invalidate(); permissionRetry = nil
-            permissionAttempts = 0
             refreshMenu()
             return
         }
         let readiness = RemappingReadiness(accessibility: AXIsProcessTrusted(),
                                             listening: CGPreflightListenEventAccess(),
                                             posting: CGPreflightPostEventAccess())
-        tap.reconcileDisabledTap()
         let protected = InputSafety.excludedApplication(NSWorkspace.shared.frontmostApplication?.bundleIdentifier) || IsSecureEventInputEnabled()
+        // Secure Input can suppress events without an activation notification.
+        // Treat this as suspension, not an irreversible tap interruption.
         if !readiness.authorized || protected { tap.stop() }
+        else { tap.reconcileDisabledTap() }
         if readiness.authorized && !protected && !tap.interrupted && !tap.isRunning { _ = tap.start() }
         refreshMenu(readiness: readiness)
-        if tap.isRunning || tap.interrupted {
+        if tap.interrupted {
             permissionRetry?.invalidate(); permissionRetry = nil
-            permissionAttempts = 0
-        } else if permissionRetry == nil && permissionAttempts < 60 {
+        } else if permissionRetry == nil {
+            // Keep a lightweight health check while native remapping is
+            // enabled. It can recover after long Secure Input sessions even
+            // if focus stays in the same application. No prompts or
+            // foreground/permission IPC on the ordinary healthy tick.
             let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
                 guard let self else { return }
-                self.permissionAttempts += 1
-                self.checkPermissions()
-                if self.permissionAttempts >= 60 {
-                    self.permissionRetry?.invalidate(); self.permissionRetry = nil
+                guard !self.menuTracking else { return }
+                if !self.tap.isRunning || IsSecureEventInputEnabled() {
+                    self.checkPermissions()
                 }
             }
+            timer.tolerance = 0.5
             permissionRetry = timer
-            RunLoop.main.add(timer, forMode: .common)
+            RunLoop.main.add(timer, forMode: .default)
         }
     }
 
@@ -753,14 +756,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
                 NSWorkspace.shared.open(url)
             }
-            self.permissionAttempts = 0
             self.checkPermissions()
         }
     }
 
     @objc private func retryTap() {
         guard !externalMode && tap.enabled else { return }
-        permissionAttempts = 0
         tap.clearInterruption()
         checkPermissions()
     }
