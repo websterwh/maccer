@@ -99,7 +99,9 @@ public final class FinderDeletionTransaction {
             guard let name = stageName, let id = stageIdentity else { return false }
             var info = stat(), opened = stat()
             return fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
-                fstat(stageFD, &opened) == 0 && Identity(info) == id && Identity(opened) == id
+                fstat(stageFD, &opened) == 0 && Identity(info) == id && Identity(opened) == id &&
+                info.st_uid == getuid() && opened.st_uid == getuid() &&
+                info.st_mode & 0o777 == 0o700 && opened.st_mode & 0o777 == 0o700
         }
         var recoveryURL: URL? {
             if stageFD >= 0 {
@@ -231,15 +233,14 @@ public final class FinderDeletionTransaction {
     private func recover(_ target: Target) -> URL? {
         guard let name = target.stageName else { return nil }
         if target.staged {
-            // Never overwrite a new file at the original location.
-            guard target.stageNameMatches(),
-                  Self.identity(at: target.stageFD, name: target.leaf) != nil,
+            // Restore only the pinned selected inode. An attacker can replace
+            // a staged directory entry after the preflight: moving that
+            // unrelated file to the original URL would misrepresent it as
+            // the user's selected item. Leave it untouched for recovery.
+            guard target.stageNameMatches(), target.matches(target.stageFD, target.leaf),
                   renameatx_np(target.stageFD, target.leaf, target.parent, target.leaf, UInt32(RENAME_EXCL)) == 0 else {
                 return target.recoveryURL
             }
-            // A source replaced between the last identity check and rename
-            // may have been staged unexpectedly. Restore it without ever
-            // deleting it; the pinned original remains outside the stage.
             target.staged = false
         }
         if target.stageNameMatches(), unlinkat(target.parent, name, AT_REMOVEDIR) == 0 {
@@ -262,8 +263,16 @@ public final class FinderDeletionTransaction {
             guard valid() else { return nil }
             errno = 0
             guard let entry = readdir(stream) else { return errno == 0 && valid() ? names : nil }
+            let count = Int(entry.pointee.d_namlen)
+            guard count > 0, count <= Int(MAXNAMLEN) else { return nil }
             let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(validatingUTF8: $0) }
+                $0.withMemoryRebound(to: UInt8.self, capacity: Int(MAXNAMLEN) + 1) { bytes -> String? in
+                    let raw = UnsafeBufferPointer(start: bytes, count: count)
+                    guard bytes[count] == 0, !raw.contains(0),
+                          let name = String(bytes: raw, encoding: .utf8),
+                          name.utf8.elementsEqual(raw) else { return nil }
+                    return name
+                }
             }
             guard let name else { return nil }
             if name == "." || name == ".." { continue }
@@ -336,18 +345,21 @@ public final class FinderDeletionTransaction {
     /// unlink. POSIX has no atomic unlink-by-inode, so we also stay within the
     /// already verified private stage and never follow links.
     private static func removeVerified(parent: Int32, name: String, tree: Tree,
-                                       directory: Bool, valid: () -> Bool) -> Bool {
+                                       directory: Bool, valid: () -> Bool,
+                                       beforeRemove: () -> Bool) -> Bool {
         guard valid(), matches(parent: parent, name: name, tree: tree),
-              valid(), matches(parent: parent, name: name, tree: tree) else { return false }
+              beforeRemove(), matches(parent: parent, name: name, tree: tree),
+              valid() else { return false }
         return unlinkat(parent, name, directory ? AT_REMOVEDIR : 0) == 0
     }
 
-    private static func purge(parent: Int32, name: String, tree: Tree, valid: () -> Bool) -> Bool {
+    private static func purge(parent: Int32, name: String, tree: Tree,
+                              valid: () -> Bool, beforeRemove: () -> Bool) -> Bool {
         guard valid(), matches(parent: parent, name: name, tree: tree) else { return false }
         guard let children = tree.children else {
             // unlinkat on a symlink removes the link itself, never its target.
             return removeVerified(parent: parent, name: name, tree: tree,
-                                  directory: false, valid: valid)
+                                  directory: false, valid: valid, beforeRemove: beforeRemove)
         }
         let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return false }
@@ -357,18 +369,21 @@ public final class FinderDeletionTransaction {
               entries(fd, valid: valid) == Set(children.keys) else { return false }
         for child in children.keys.sorted() {
             guard let node = children[child],
-                  purge(parent: fd, name: child, tree: node, valid: valid) else { return false }
+                  purge(parent: fd, name: child, tree: node,
+                        valid: valid, beforeRemove: beforeRemove) else { return false }
         }
         guard entries(fd, valid: valid)?.isEmpty == true else { return false }
         return removeVerified(parent: parent, name: name, tree: tree,
-                              directory: true, valid: valid)
+                              directory: true, valid: valid, beforeRemove: beforeRemove)
     }
 
     /// Staging is reversible; purge is not. Check cancellation before every
     /// stage and every purge, restore all surviving items on failure, and
     /// never retry automatically. Recursion uses a bounded inode manifest,
     /// descriptor-relative operations, no symlink traversal or mount crossing.
-    public func execute(preStageAuthorized: () -> Bool = { true }, stillAuthorized: () -> Bool) -> Result {
+    public func execute(preStageAuthorized: () -> Bool = { true },
+                        prePurgeAuthorized: () -> Bool = { true },
+                        stillAuthorized: () -> Bool) -> Result {
         // A transaction is strictly single-use even when called by racing
         // workers. The lock protects only admission, never filesystem work.
         executionLock.lock()
@@ -407,7 +422,7 @@ public final class FinderDeletionTransaction {
         // possible to re-query that same selection. The mandatory live
         // session/permission callback is checked immediately before the
         // irreversible phase and once more at every individual unlink.
-        guard stillAuthorized(),
+        guard stillAuthorized(), prePurgeAuthorized(), stillAuthorized(),
               targets.allSatisfy({
                   $0.parentStillAtOriginalPath() && $0.stageNameMatches() &&
                   $0.matches($0.stageFD, $0.leaf)
@@ -415,7 +430,14 @@ public final class FinderDeletionTransaction {
         for target in targets {
             guard stillAuthorized(), target.parentStillAtOriginalPath(),
                   target.stageNameMatches(), target.matches(target.stageFD, target.leaf), let tree = target.tree,
-                  Self.purge(parent: target.stageFD, name: target.leaf, tree: tree, valid: stillAuthorized) else { return failure() }
+                  Self.purge(parent: target.stageFD, name: target.leaf, tree: tree,
+                             valid: stillAuthorized, beforeRemove: {
+                      // There is no Finder selection to re-read once it has
+                      // been staged. Bind each irreversible unlink to the
+                      // original parent and private stage inode/mode instead.
+                      stillAuthorized() && target.parentStillAtOriginalPath() &&
+                          target.stageNameMatches()
+                  }) else { return failure() }
             target.staged = false
             removed += 1
         }

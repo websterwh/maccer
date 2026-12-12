@@ -33,7 +33,9 @@ enum GuardedFinderAction {
         func current() -> Bool {
             authorized() && sessionAuthorized() && !IsSecureEventInputEnabled() && AXIsProcessTrusted() &&
                 CGPreflightListenEventAccess() && CGPreflightPostEventAccess() &&
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                FinderSelectionAuthority.automationStatus() == 0 &&
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == pid &&
+                !IsSecureEventInputEnabled() && authorized()
         }
         guard current(), ProcessInfo.processInfo.systemUptime < startDeadline,
               let latest = FinderSelectionAuthority.capture(processID: pid, deadline: startDeadline),
@@ -47,6 +49,14 @@ enum GuardedFinderAction {
             guard current(), let fresh = FinderSelectionAuthority.capture(processID: pid, deadline: freshDeadline),
                   latest.matches(fresh), transaction.stillMatchesSelection(fresh.urls) else { return false }
             return current() && ProcessInfo.processInfo.systemUptime < freshDeadline
+        }, prePurgeAuthorized: {
+            // The original selected URLs no longer exist after staging.
+            // Reauthorize the live GUI session/permission and foreground
+            // immediately before irreversible removal, without reusing
+            // the traversal's amortized permission check.
+            allowed = current()
+            lastCheck = ProcessInfo.processInfo.systemUptime
+            return allowed && lastCheck < operationDeadline
         }) {
             let now = ProcessInfo.processInfo.systemUptime
             guard authorized(), now < operationDeadline else { return false }
@@ -54,7 +64,7 @@ enum GuardedFinderAction {
                 lastCheck = now
                 allowed = current()
             }
-            return allowed
+            return allowed && authorized() && ProcessInfo.processInfo.systemUptime < operationDeadline
         }
         if !result.recoveryDirectories.isEmpty {
             DispatchQueue.main.async {

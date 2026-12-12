@@ -53,6 +53,21 @@ public struct HIDAuxiliaryEngine {
 
     public var buttonMask: UInt32 { buttons.values.reduce(0, |) }
 
+    /// Only a real state transition may interrupt another device's gesture.
+    /// Validation of the usage/value is performed by the router first.
+    func controlChanges(route: HIDReportRoute, device: UInt64, usage: UInt16, down: Bool) -> Bool {
+        let state = route == .consumer ? consumers : systems
+        return (state[device]?.contains(usage) == true) != down
+    }
+
+    /// Clear all local ownership even after a report-capacity failure.
+    mutating func reset() {
+        consumers.removeAll()
+        systems.removeAll()
+        buttons.removeAll()
+        failed = false
+    }
+
     private static func update(_ state: inout [UInt64: Set<UInt16>], device: UInt64,
                                usage: UInt16, down: Bool) -> [UInt16]? {
         let previous = Set(state.values.flatMap { $0 })

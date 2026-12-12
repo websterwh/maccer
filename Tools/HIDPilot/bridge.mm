@@ -243,14 +243,44 @@ struct ForegroundContext {
 };
 ForegroundContext foreground;
 
+// The selected registry ID identifies one IOHID service, not a stable
+// hardware descriptor or USB port. Capture both, read-only, and reject a
+// changed/replaced interface instead of assuming the original routing is
+// still lossless. This is provenance *consistency*, not device attestation:
+// vendor/product strings and even USB descriptors can be spoofed.
+struct PhysicalDeviceEvidence {
+    uint64_t registry = 0;
+    uint32_t vendor = 0, product = 0, version = 0, location = 0;
+    std::string service_path;
+    std::vector<uint8_t> report_descriptor;
+
+    bool operator==(const PhysicalDeviceEvidence&) const = default;
+
+    bool known_opaque_k4() const {
+        // Verified K4 v1 USB signature. Apple's VID/PID is also reused by
+        // other models, so this conservative exclusion is NOT a decoder.
+        // No 0xFF/0x03 scalar or report-ID-5 vendor data is discarded.
+        return vendor == 0x05ac && product == 0x024f && version == 0x0107;
+    }
+};
+std::optional<PhysicalDeviceEvidence> read_physical_evidence(IOHIDDeviceRef device);
+
 struct Device {
     uint64_t id;
     IOHIDDeviceRef ref;
+    std::optional<PhysicalDeviceEvidence> evidence;
     bool seized = false;
     bool scheduled = false;
     Device(uint64_t value, IOHIDDeviceRef device): id(value), ref(device) {}
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
+    bool capture() {
+        evidence = read_physical_evidence(ref);
+        return evidence && evidence->registry == id && !evidence->known_opaque_k4();
+    }
+    bool unchanged() const {
+        return evidence && read_physical_evidence(ref) == evidence;
+    }
     void release() {
         if (scheduled) {
             IOHIDDeviceUnscheduleFromRunLoop(ref, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
@@ -308,6 +338,43 @@ bool eligible(IOHIDDeviceRef d) {
         is_true(d, CFSTR("Built-In")) || is_true(d, CFSTR("VirtualHIDDevice"))) return false;
     return registry_id(d) != 0;
 }
+std::optional<uint32_t> unsigned_device_property(IOHIDDeviceRef device, CFStringRef key) {
+    CFTypeRef value = IOHIDDeviceGetProperty(device, key);
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return std::nullopt;
+    int64_t parsed = -1;
+    if (!CFNumberGetValue(static_cast<CFNumberRef>(value), kCFNumberSInt64Type, &parsed) ||
+        parsed < 0 || parsed > UINT32_MAX) return std::nullopt;
+    return static_cast<uint32_t>(parsed);
+}
+std::optional<PhysicalDeviceEvidence> read_physical_evidence(IOHIDDeviceRef device) {
+    if (!device || !eligible(device)) return std::nullopt;
+    auto vendor = unsigned_device_property(device, CFSTR("VendorID"));
+    auto product = unsigned_device_property(device, CFSTR("ProductID"));
+    auto version = unsigned_device_property(device, CFSTR("VersionNumber"));
+    auto location = unsigned_device_property(device, CFSTR("LocationID"));
+    CFTypeRef bytes = IOHIDDeviceGetProperty(device, CFSTR("ReportDescriptor"));
+    if (!vendor || !product || !version || !location ||
+        !bytes || CFGetTypeID(bytes) != CFDataGetTypeID()) return std::nullopt;
+    auto descriptor = static_cast<CFDataRef>(bytes);
+    const auto length = CFDataGetLength(descriptor);
+    // Refuse missing or huge descriptors instead of hashing unbounded input.
+    if (length <= 0 || length > 8192) return std::nullopt;
+    auto service = IOHIDDeviceGetService(device);
+    if (!service) return std::nullopt;
+    io_string_t path {};
+    if (IORegistryEntryGetPath(service, kIOServicePlane, path) != KERN_SUCCESS ||
+        path[0] == '\0') return std::nullopt;
+    PhysicalDeviceEvidence evidence;
+    evidence.registry = registry_id(device);
+    evidence.vendor = *vendor;
+    evidence.product = *product;
+    evidence.version = *version;
+    evidence.location = *location;
+    evidence.service_path = path;
+    evidence.report_descriptor.assign(CFDataGetBytePtr(descriptor),
+                                      CFDataGetBytePtr(descriptor) + length);
+    return evidence;
+}
 // IOHID exposes array selectors both as raw slots (usage UINT32_MAX)
 // and as decoded, individual binary usages. Only the latter are forwarded.
 // Rollover/error usages must still abort on activation.
@@ -363,6 +430,8 @@ IOHIDDeviceRef find_device(uint64_t wanted, bool list, std::set<uint64_t> *inven
     return selected;
 }
 bool supported_interface(IOHIDDeviceRef device, bool *pointing, bool *keyboard_present) {
+    const auto evidence = read_physical_evidence(device);
+    if (!evidence || evidence->known_opaque_k4()) return false;
     CFArrayRef elements = IOHIDDeviceCopyMatchingElements(device, nullptr, kIOHIDOptionsTypeNone);
     if (!elements) return false;
     bool result = true, keyboard = false, pointer = false;
@@ -728,6 +797,13 @@ void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef 
         !transport_connected || failed || lost || interrupted ||
         secure_input_active_or_unknown()) { lost = true; return; }
     IOHIDElementRef element = IOHIDValueGetElement(value);
+    // A callback may only name an element from the precise selected IOHID
+    // instance. A reused/foreign device or stale registry generation must
+    // never feed the remapping state machine.
+    if (!element || IOHIDElementGetDevice(element) != device->ref) {
+        lost = true;
+        return;
+    }
     const auto usage = IOHIDElementGetUsage(element);
     const auto v = IOHIDValueGetIntegerValue(value);
     if (array_slot(element)) return;
@@ -899,7 +975,8 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             if (!ref) { std::fprintf(stderr, "Selected external USB input interface not found.\n"); return 5; }
             devices.push_back(std::make_unique<Device>(wanted[i], ref));
             bool pointing = false, keyboard = false;
-            if (!supported_interface(ref, &pointing, &keyboard)) {
+            if (!supported_interface(ref, &pointing, &keyboard) ||
+                !devices.back()->capture()) {
                 std::fprintf(stderr, "Selected interface contains unsupported or vendor-defined input.\n");
                 return 5;
             }
@@ -959,21 +1036,25 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
         // exclusive open, to narrow the race with a newly pressed key.
         for (auto &d : devices) {
             if (!all_ready) break;
+            if (!d->unchanged()) { all_ready = false; break; }
             if (IOHIDDeviceOpen(d->ref, kIOHIDOptionsTypeNone) != kIOReturnSuccess) { all_ready = false; break; }
             bool released = no_keys_down(d->ref);
             IOHIDDeviceClose(d->ref, kIOHIDOptionsTypeNone);
-            all_ready = released && ready && transport_connected && !failed && !lost && !interrupted;
+            all_ready = released && d->unchanged() && ready && transport_connected &&
+                        !failed && !lost && !interrupted;
         }
         if (all_ready && (!permit.valid() || !lease.valid() || !gui_console_authorized() ||
                           other_remapper_active() || karabiner_core_present())) all_ready = false;
         for (auto &d : devices) {
             if (!all_ready || !ready || !transport_connected || failed || lost || interrupted ||
-                !permit.valid() || !lease.valid() || !gui_console_authorized()) {
+                !permit.valid() || !lease.valid() || !gui_console_authorized() ||
+                !d->unchanged()) {
                 all_ready = false; break;
             }
             if (IOHIDDeviceOpen(d->ref, kIOHIDOptionsTypeSeizeDevice) != kIOReturnSuccess) { all_ready = false; break; }
             d->seized = true;
-            if (!no_keys_down(d->ref) || !gui_console_authorized()) { all_ready = false; break; }
+            if (!no_keys_down(d->ref) || !gui_console_authorized() ||
+                !d->unchanged()) { all_ready = false; break; }
             IOHIDDeviceRegisterInputValueCallback(d->ref, value_changed, d.get());
             IOHIDDeviceRegisterRemovalCallback(d->ref, removed, d.get());
             IOHIDDeviceScheduleWithRunLoop(d->ref, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
@@ -984,9 +1065,26 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             std::fprintf(stderr, "External keyboard preview active for at most 15 seconds.\n");
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             auto next_check = std::chrono::steady_clock::now();
+            auto next_provenance_check = std::chrono::steady_clock::now();
             auto next_tick = std::chrono::steady_clock::now();
             while (!interrupted && !failed && !lost && ready && transport_connected &&
                    std::chrono::steady_clock::now() < deadline) {
+                if (std::chrono::steady_clock::now() >= next_provenance_check) {
+                    // The full original USB interface descriptor and service
+                    // topology must remain byte-identical during capture.
+                    // A removed/replaced interface fails closed even if an
+                    // identical vendor/product string reappears at its port.
+                    // Reconfirm active graphical permission here as well,
+                    // rather than leaving login/console revocation detection
+                    // exclusively to the slower one-second inventory probe.
+                    if (!gui_console_authorized()) { lost = true; break; }
+                    for (const auto &d : devices) {
+                        if (!d->unchanged()) { lost = true; break; }
+                    }
+                    if (lost) break;
+                    next_provenance_check = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(250);
+                }
                 if (std::chrono::steady_clock::now() >= next_check) {
                     // Detect newly competing engines and session changes.
                     std::set<uint64_t> inventory;

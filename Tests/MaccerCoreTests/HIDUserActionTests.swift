@@ -226,4 +226,27 @@ final class HIDUserActionTests: XCTestCase {
         XCTAssertEqual(HIDActionSocket.receiveFocusReply(fd: fds[0], deadline: now + 0.01), .disconnected)
     }
 
+    func testFreshSequenceCannotReplayCompletedPhysicalEvent() {
+        let r = rule()
+        let input = Stroke(code: 14, modifiers: Modifiers.command, sides: 8)
+        func request(_ time: TimeInterval, _ purpose: HIDUserActionRequest.Purpose, device: UInt64 = 1) -> HIDUserActionRequest {
+            .init(ruleID: r.id, context: app, issuedAt: time, input: input, deviceID: device, purpose: purpose)
+        }
+        var session = HIDActionSession()
+        XCTAssertTrue(session.accept(.init(kind: .startup, sequence: 1, issuedAt: 1), now: 1.01))
+        let focus = request(1.02, .focus)
+        XCTAssertTrue(session.accept(.init(kind: .request, sequence: 2, issuedAt: 1.02, request: focus), now: 1.03))
+        XCTAssertFalse(session.accept(.init(kind: .request, sequence: 3, issuedAt: 1.02, request: focus), now: 1.03))
+        let wrongDevice = request(1.02, .action, device: 2)
+        XCTAssertFalse(session.accept(.init(kind: .request, sequence: 3, issuedAt: 1.02, request: wrongDevice), now: 1.03))
+        let action = request(1.02, .action)
+        XCTAssertTrue(session.accept(.init(kind: .request, sequence: 3, issuedAt: 1.02, request: action), now: 1.03))
+        XCTAssertFalse(session.accept(.init(kind: .request, sequence: 4, issuedAt: 1.02, request: action), now: 1.04))
+        XCTAssertFalse(session.accept(.init(kind: .request, sequence: 4, issuedAt: 1.02, request: focus), now: 1.04))
+        XCTAssertTrue(session.accept(.init(kind: .cancel, sequence: 4, issuedAt: 1.04), now: 1.05))
+        XCTAssertFalse(session.accept(.init(kind: .request, sequence: 5, issuedAt: 1.02, request: action), now: 1.05))
+        let next = request(1.05, .action)
+        XCTAssertTrue(session.accept(.init(kind: .request, sequence: 5, issuedAt: 1.05, request: next), now: 1.06))
+    }
+
 }

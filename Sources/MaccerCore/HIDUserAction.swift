@@ -193,21 +193,43 @@ public struct HIDActionFrame: Codable, Equatable {
 public struct HIDActionSession {
     public private(set) var started = false
     private var sequence: UInt64 = 0
+    private var lastIssuedAt: TimeInterval = -.infinity
+    private var eventRequest: HIDUserActionRequest?
+    private var eventCompleted = false
     public init() {}
     public mutating func accept(_ frame: HIDActionFrame, now: TimeInterval) -> Bool {
         guard now.isFinite, frame.issuedAt.isFinite, now >= frame.issuedAt,
               now - frame.issuedAt <= HIDActionSocket.timeout,
-              sequence < 24_000, frame.sequence == sequence + 1 else { return false }
+              sequence < 24_000, frame.sequence == sequence + 1,
+              frame.issuedAt >= lastIssuedAt else { return false }
         switch frame.kind {
         case .startup:
             guard !started, frame.request == nil else { return false }
             started = true
+            eventRequest = nil
+            eventCompleted = true
         case .cancel:
-            guard started, frame.request == nil else { return false }
+            guard started, frame.request == nil, frame.issuedAt > lastIssuedAt else { return false }
+            eventRequest = nil
+            eventCompleted = true
         case .request:
             guard started, let request = frame.request, request.issuedAt == frame.issuedAt else { return false }
+            if frame.issuedAt == lastIssuedAt {
+                // Only the continuation of a single physical event may
+                // share its issuance timestamp. A fresh wire sequence
+                // cannot turn an already completed request into a new act.
+                guard !eventCompleted, let previous = eventRequest,
+                      previous.purpose == .focus,
+                      request.purpose != .focus,
+                      previous.bundle == request.bundle, previous.path == request.path,
+                      previous.processID == request.processID,
+                      previous.input == request.input, previous.deviceID == request.deviceID else { return false }
+            }
+            eventRequest = request
+            eventCompleted = request.purpose != .focus
         }
         sequence = frame.sequence
+        lastIssuedAt = frame.issuedAt
         return true
     }
 }

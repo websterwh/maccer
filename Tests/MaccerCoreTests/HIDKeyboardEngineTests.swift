@@ -148,6 +148,17 @@ final class HIDKeyboardEngineTests: XCTestCase {
         XCTAssertEqual(e.process(usage: 5, down: false, context: browser), [.init()])
     }
 
+    func testCompatibleOneShotWhileOtherDeviceHoldsKey() {
+        let r = RemapRule(title: "One shot", input: Stroke(code: 0),
+                          actions: [Action(stroke: Stroke(code: 11), repeats: false)])
+        var e = HIDKeyboardEngine(rules: [r])
+        XCTAssertEqual(e.process(usage: 6, down: true, context: browser, device: 1), [.init(keys: [6])])
+        XCTAssertEqual(e.process(usage: 4, down: true, context: browser, device: 2),
+                       [.init(keys: [5, 6]), .init(keys: [6])])
+        XCTAssertTrue(e.process(usage: 4, down: false, context: browser, device: 2).isEmpty)
+        XCTAssertEqual(e.process(usage: 6, down: false, context: browser, device: 1), [.init()])
+    }
+
     func testUnsupportedMixedSequenceDoesNotPartiallyExecute() {
         var r = rule()
         r.actions.append(Action(kind: "shell", value: "never execute"))

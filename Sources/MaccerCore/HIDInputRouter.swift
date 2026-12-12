@@ -46,6 +46,7 @@ public struct HIDInputRouter {
     private var physicalButtons: Set<Button> = []
     private var endedGestures: Set<Button> = []
     private var invalidInput = false
+    public private(set) var terminated = false
     public var failed: Bool { invalidInput || keyboard.capacityExceeded || auxiliary.failed }
     /// Plain X/Y motion cannot start an action. Only context-sensitive held
     /// state needs per-motion foreground IPC; all other routes and ticks
@@ -114,7 +115,7 @@ public struct HIDInputRouter {
     }
 
     public mutating func advance(context: HIDApplicationContext?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDOutputReport] {
-        guard !failed else { return [] }
+        guard !failed, !terminated else { return [] }
         var result: [HIDOutputReport] = []
         if let g = gesture, (g.bundle != context?.bundle || g.path != context?.path || g.processID != context?.processID) {
             result += finishGesture(interrupted: true)
@@ -125,7 +126,7 @@ public struct HIDInputRouter {
 
     public mutating func process(route: HIDReportRoute, device: UInt64, usage: UInt16,
                                  value: Int64, context: HIDApplicationContext?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDOutputReport] {
-        guard !failed else { return [] }
+        guard !failed, !terminated else { return [] }
         if route == .keyboard {
             guard (4...255).contains(usage), value == 0 || value == 1 else {
                 invalidInput = true; return []
@@ -195,10 +196,17 @@ public struct HIDInputRouter {
         // Relative pointer movement must retain the current button mask.
         // Other auxiliary controls end mapped gestures before forwarding.
         var result = advance(context: context, now: now)
+        if route == .consumer || route == .system {
+            guard value == 0 || value == 1,
+                  route == .consumer ? (1...768).contains(usage) : (0x81...0x83).contains(usage) else {
+                invalidInput = true; return []
+            }
+            guard auxiliary.controlChanges(route: route, device: device, usage: usage, down: value == 1) else { return result }
+        }
         if value != 0 && (route == .consumer || route == .system || route == .wheel || route == .pan) {
             result += keyboard.interruptDeferredModifier().map(HIDOutputReport.keyboard)
         }
-        if route == .consumer || route == .system {
+        if value != 0 && (route == .consumer || route == .system) {
             result += finishGesture(interrupted: true)
             result += keyboard.prepareForPointerInput().map(HIDOutputReport.keyboard)
         } else if value != 0 && (route == .wheel || route == .pan) {
@@ -214,11 +222,29 @@ public struct HIDInputRouter {
     }
 
     public mutating func removeDevice(_ device: UInt64) -> [HIDOutputReport] {
+        guard !terminated else { return [] }
         var result = finishGesture(interrupted: true)
         physicalButtons = physicalButtons.filter { $0.device != device }
         endedGestures = endedGestures.filter { $0.device != device }
         result += auxiliary.removeDevice(device).map(HIDOutputReport.auxiliary)
         result += keyboard.removeDevice(device).map(HIDOutputReport.keyboard)
         return result
+    }
+
+    /// Terminal local neutralization, including after invalid input or
+    /// transport failure. A terminated router cannot process another event
+    /// or revive deferred actions. The hardware bridge separately attempts
+    /// these neutral report families before resetting the DriverKit client.
+    @discardableResult
+    public mutating func terminate() -> [HIDOutputReport] {
+        guard !terminated else { return [] }
+        terminated = true
+        gesture = nil
+        physicalButtons.removeAll()
+        endedGestures.removeAll()
+        auxiliary.reset()
+        let neutral = keyboard.reset()
+        return [.auxiliary(.pointer(.init())), .keyboard(neutral),
+                .auxiliary(.consumer([])), .auxiliary(.system([]))]
     }
 }

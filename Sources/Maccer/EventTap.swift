@@ -41,6 +41,7 @@ final class EventTap {
     }
     private let foregroundReader = BoundedFreshQuery<Foreground>(label: "com.websterwh.maccer.foreground", maximumWait: 0.025)
     private let permissionReader = BoundedFreshQuery<PermissionProbe>(label: "com.websterwh.maccer.permissions", maximumWait: 0.025)
+    private let systemVariableReader = BoundedFreshQuery<String>(label: "com.websterwh.maccer.system-variable", maximumWait: 0.010)
     private let finderAction = NativeFinderAction()
     private var lastPhysicalFlags: UInt64 = 0
     private var variables: [String: String] = [:]
@@ -62,7 +63,7 @@ final class EventTap {
     private var timingTimer: Timer?
     private var activeProfileCallbacks = 0
     private enum TimingPhase: String, CaseIterable {
-        case callback, secureInput, authorization, accessibilityTrust, listenPermission, postPermission
+        case callback, incomingEventAge, secureInput, authorization, accessibilityTrust, listenPermission, postPermission
         case foreground, matching, focus, delivery, posting, actions
     }
     private struct PermissionProbe {
@@ -91,7 +92,8 @@ final class EventTap {
 
     @inline(__always)
     private func timed<T>(_ phase: TimingPhase, _ body: () -> T) -> T {
-        guard timingEnabled else { return body() }
+        // Aggregate only; log exceptional windows by default. Detailed
+        // profiling includes every window when explicitly enabled.
         let started = DispatchTime.now().uptimeNanoseconds
         let value = body()
         note(phase, since: started)
@@ -108,6 +110,11 @@ final class EventTap {
         // AX IPC can spin a nested run loop. Never format or log while an
         // input callback is on the stack, even if its timer fires.
         guard activeProfileCallbacks == 0, !timing.isEmpty else { return }
+        let exceptional = timing.values.contains { $0.overBudget > 0 }
+        guard timingEnabled || exceptional else {
+            timing.removeAll(keepingCapacity: true)
+            return
+        }
         let summary = TimingPhase.allCases.compactMap { phase -> String? in
             guard let stats = timing[phase], stats.count > 0 else { return nil }
             let mean = Double(stats.total) / Double(stats.count) / 1_000_000
@@ -116,7 +123,9 @@ final class EventTap {
                           phase.rawValue, stats.count, mean, peak, stats.overBudget)
         }.joined(separator: "; ")
         timing.removeAll(keepingCapacity: true)
-        NSLog("Maccer event-tap aggregate timing (phases may overlap): %@", summary)
+        DispatchQueue.global(qos: .utility).async {
+            NSLog("Maccer event-tap aggregate timing (incoming age is not callback duration; phases may overlap): %@", summary)
+        }
     }
 
     var isRunning: Bool {
@@ -127,9 +136,7 @@ final class EventTap {
     @discardableResult
     func start() -> Bool {
         if isRunning { return true }
-        let readiness = RemappingReadiness(accessibility: AXIsProcessTrusted(),
-                                            listening: CGPreflightListenEventAccess(),
-                                            posting: CGPreflightPostEventAccess())
+        let readiness = NativeSafetyProbe.readiness()
         guard !suspending, readiness.mayRun(enabled: enabled, external: false, interrupted: interrupted),
               canActivate else { return false }
         stop()
@@ -166,7 +173,7 @@ final class EventTap {
             return false
         }
         started = isRunning
-        if started && timingEnabled {
+        if started {
             let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
                 self?.reportTimings()
             }
@@ -177,17 +184,7 @@ final class EventTap {
     }
 
     var canActivate: Bool {
-        let flags = CGEventSource.flagsState(.hidSystemState).rawValue
-        let buttons = (0...4).contains { index in
-            guard let button = CGMouseButton(rawValue: UInt32(index)) else { return false }
-            return CGEventSource.buttonState(.hidSystemState, button: button)
-        }
-        let keys = (0...127).contains { code in
-            code != 57 && CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code))
-        }
-        return InputSafety.mayActivate(bundle: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-                                       modifiers: flags, buttonDown: buttons, keyDown: keys,
-                                       secureInput: IsSecureEventInputEnabled(), menuTracking: menuTracking)
+        NativeSafetyProbe.canActivate(menuTracking: menuTracking)
     }
 
     /// macOS may remove unauthorized events from the requested mask.
@@ -211,10 +208,8 @@ final class EventTap {
         let needsReset = port != nil || !held.isEmpty || !taps.isEmpty || remapper.isRemapping || !variables.isEmpty
         timingTimer?.invalidate()
         timingTimer = nil
-        if timingEnabled {
-            if activeProfileCallbacks == 0 { reportTimings() }
-            else { DispatchQueue.main.async { [weak self] in self?.reportTimings() } }
-        }
+        if activeProfileCallbacks == 0 { reportTimings() }
+        else { DispatchQueue.main.async { [weak self] in self?.reportTimings() } }
         if let port {
             CGEvent.tapEnable(tap: port, enable: false)
             CFMachPortInvalidate(port)
@@ -236,8 +231,8 @@ final class EventTap {
     func cancelDeferredModifiers() {
         finderAction.cancel()
         guard !taps.isEmpty else { return }
-        let mayPost = CGPreflightPostEventAccess()
-        for (code, candidate) in taps where mayPost && !IsSecureEventInputEnabled() {
+        let mayPost = NativeSafetyProbe.readiness().posting && !NativeSafetyProbe.secureInputActiveOrUnknown()
+        for (code, candidate) in taps where mayPost {
             if let pending = candidate.pending, CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code)) {
                 emit(pending, proxy: nil)
             }
@@ -252,7 +247,7 @@ final class EventTap {
         cancelDeferredModifiers()
         let keyboardHolds = held.filter { $0.key.kind == "key" && $0.value.output != nil }
         guard !keyboardHolds.isEmpty else { return }
-        guard !IsSecureEventInputEnabled(), CGPreflightPostEventAccess() else {
+        guard !NativeSafetyProbe.secureInputActiveOrUnknown(), NativeSafetyProbe.readiness().posting else {
             stop()
             return
         }
@@ -278,20 +273,15 @@ final class EventTap {
 
     private func authorizeConsumption(startedAt: TimeInterval, expectedPID: pid_t? = nil) -> Bool {
         guard !interrupted, !suspending, port != nil else { return false }
-        if timed(.secureInput, { IsSecureEventInputEnabled() }) {
-            suspendForProtectedInput()
-            return false
-        }
         var foregroundMatches = true
         let authorized = (authorizedThisCallback && expectedPID == nil) || timed(.authorization) {
-            let profile = timingEnabled
             let probe = permissionReader.read(deadline: startedAt + 0.075) { deadline in
                 var durations: [(TimingPhase, UInt64)] = []
                 func check(_ phase: TimingPhase, _ body: () -> Bool) -> Bool {
                     guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
                     let start = DispatchTime.now().uptimeNanoseconds
                     let result = body()
-                    if profile { durations.append((phase, DispatchTime.now().uptimeNanoseconds - start)) }
+                    durations.append((phase, DispatchTime.now().uptimeNanoseconds - start))
                     return result
                 }
                 let allowed = check(.accessibilityTrust) { AXIsProcessTrusted() } &&
@@ -300,17 +290,16 @@ final class EventTap {
                 let matches = expectedPID.map { pid in
                     check(.foreground) { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
                 } ?? true
-                return PermissionProbe(authorized: allowed, foregroundMatches: matches, timings: durations)
+                // The fresh protection check is last, after all potentially
+                // blocking permission/foreground work, on the bounded worker.
+                let unprotected = check(.secureInput) { !IsSecureEventInputEnabled() }
+                return PermissionProbe(authorized: allowed && unprotected, foregroundMatches: matches, timings: durations)
             }
             if let probe {
                 for (phase, duration) in probe.timings { timing[phase, default: TimingStats()].record(duration) }
                 foregroundMatches = probe.foregroundMatches
             }
             return probe?.authorized == true
-        }
-        if timed(.secureInput, { IsSecureEventInputEnabled() }) {
-            suspendForProtectedInput()
-            return false
         }
         guard authorized,
               !interrupted, !suspending, port != nil,
@@ -332,13 +321,14 @@ final class EventTap {
         // Release only output keys/buttons still held, and restore real flags.
         let physicalFlags = CGEventSource.flagsState(.hidSystemState).rawValue
         physicalFnDown = physicalFlags & Modifiers.fn != 0
-        let mayPost = CGPreflightPostEventAccess()
+        let mayPost = NativeSafetyProbe.readiness().posting
         for (input, item) in held where mayPost {
             releaseChangedOutput(input: input, item: item, physicalFlags: physicalFlags)
         }
         // A deferred modifier may have been physically released while the
         // tap was unavailable. Never replay an obsolete modifier-down.
-        for (code, candidate) in taps where mayPost && !IsSecureEventInputEnabled() {
+        let mayReplay = mayPost && !NativeSafetyProbe.secureInputActiveOrUnknown()
+        for (code, candidate) in taps where mayReplay {
             if let pending = candidate.pending,
                CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code)) {
                 emit(pending, proxy: nil)
@@ -394,7 +384,9 @@ final class EventTap {
             guard let app else { return nil }
             return timed(.focus) { FocusedElementRole.read(processID: app.pid, deadline: deadline) }
         case "system.use_fkeys_as_standard_function_keys":
-            return (UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.keyboard.fnState"] as? Bool ?? false) ? "1" : "0"
+            return systemVariableReader.read(deadline: deadline) { _ in
+                (UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.keyboard.fnState"] as? Bool ?? false) ? "1" : "0"
+            }
         default: return variables[name] ?? "0"
         }
     }
@@ -613,26 +605,30 @@ final class EventTap {
         }
         callbackActive = true
         defer { callbackActive = false }
-        let callbackStart = timingEnabled ? DispatchTime.now().uptimeNanoseconds : 0
-        if timingEnabled { activeProfileCallbacks += 1 }
+        let callbackStart = DispatchTime.now().uptimeNanoseconds
+        activeProfileCallbacks += 1
         authorizedThisCallback = false
         defer {
             authorizedThisCallback = false
-            if timingEnabled {
-                note(.callback, since: callbackStart)
-                activeProfileCallbacks -= 1
-            }
+            note(.callback, since: callbackStart)
+            activeProfileCallbacks -= 1
         }
         let startedAt = ProcessInfo.processInfo.systemUptime
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             // Do not repeatedly re-enable a tap the OS disabled. Let physical
             // input through and allow an explicit retry from the menu.
-            if IsSecureEventInputEnabled() { suspendForProtectedInput() }
+            if NativeSafetyProbe.secureInputActiveOrUnknown(deadline: startedAt + 0.012) { suspendForProtectedInput() }
             else { interrupt() }
             return event
         }
         if interrupted || suspending { return event }
         if event.getIntegerValueField(.eventSourceUserData) == marker { return event }
+        // Quartz timestamps are nanoseconds since system startup. Incoming
+        // age includes delivery/scheduling delay before our code runs and
+        // must not be reported as our callback's execution time.
+        if event.timestamp > 0, event.timestamp <= callbackStart {
+            timing[.incomingEventAge, default: TimingStats()].record(callbackStart - event.timestamp)
+        }
         // Any later meaningful physical input invalidates the pending
         // destructive transaction; normal key/modifier releases do not.
         let flags = event.flags.rawValue
@@ -650,7 +646,7 @@ final class EventTap {
         // preflights are needed only before consuming/posting, rather than on
         // unrelated keys while an independent remap is held.
         if !held.isEmpty || !taps.isEmpty || remapper.isRemapping {
-            if timed(.secureInput, { IsSecureEventInputEnabled() }) {
+            if timed(.secureInput, { NativeSafetyProbe.secureInputActiveOrUnknown(deadline: startedAt + 0.012) }) {
                 suspendForProtectedInput()
                 return event
             }

@@ -244,6 +244,10 @@ do {
             return Unmanaged<Pilot>.fromOpaque(context).takeUnretainedValue().transport.startup()
         })
     }
+    // The C++ bridge has already released physical devices and attempted
+    // neutral driver reports. Clear all local owners and pending actions
+    // without attempting any additional transport after teardown.
+    pilot.router.terminate()
     withExtendedLifetime(pilot) {}
     exit(result)
 } catch {

@@ -90,6 +90,43 @@ int main() {
         passed &= neither.calls.empty();
     }
 
+    // Exact, bounded physical provenance: changing one descriptor byte or
+    // service path/USB port/firmware revision invalidates an authorized
+    // snapshot. The documented 05ac:024f v1.07 K4 signature is conservatively
+    // rejected regardless of a forged product string; this does not imply
+    // any vendor-defined report can be translated.
+    {
+        PhysicalDeviceEvidence original {
+            .registry = 125, .vendor = 0x1234, .product = 0x4567,
+            .version = 0x0201, .location = 0x12450000,
+            .service_path = "IOService:/USBHost/Interface0",
+            .report_descriptor = {0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0xc0}
+        };
+        auto same = original;
+        passed &= original == same && !original.known_opaque_k4();
+        same.report_descriptor[2] ^= 0x01;
+        passed &= !(original == same);
+        same = original;
+        same.location++;
+        passed &= !(original == same);
+        same = original;
+        same.service_path += "/replacement";
+        passed &= !(original == same);
+        same = original;
+        same.version++;
+        passed &= !(original == same);
+        same = original;
+        same.registry++;
+        passed &= !(original == same);
+        same = original;
+        same.vendor = 0x05ac;
+        same.product = 0x024f;
+        same.version = 0x0107;
+        passed &= same.known_opaque_k4();
+        same.version = 0x0108;
+        passed &= !same.known_opaque_k4();
+    }
+
     // Artificially stall the actual shared dispatcher and verify that the
     // policy refuses further submissions at the 100ms budget rather than
     // allowing an unbounded stream of queued HID requests.
@@ -113,6 +150,6 @@ int main() {
         std::fputs("FAIL: dispatcher FIFO/backpressure policy\n", stderr);
         return 1;
     }
-    std::puts("PASS: dispatcher FIFO, bounded backpressure, exact neutral/reset/terminate ordering and process generation");
+    std::puts("PASS: dispatcher FIFO, backpressure, neutral ordering, kernel generation and HID provenance rejection");
     return 0;
 }

@@ -86,6 +86,13 @@ public enum FinderSelectionAuthority {
     private static let maxSubtreeDepth = 4
     private static let maxSubtreeNodes = 24
 
+    /// AX array attributes are retrieved only after a count query. Never
+    /// materialize unbounded AXSelectedRows/AXSelectedChildren/AXChildren
+    /// arrays from another process, even if the subsequent traversal is capped.
+    static func boundedAttributeCount(_ count: Int, children: Bool) -> Bool {
+        count >= 0 && count <= (children ? maxSubtreeNodes : maxSelection)
+    }
+
     private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     private static func active(_ deadline: TimeInterval) -> Bool {
@@ -445,19 +452,30 @@ public enum FinderSelectionAuthority {
         }
 
         private func nodes(_ item: AXUIElement, _ name: String) -> Field<[LiveNode]> {
-            switch typed(item, name, as: [Any].self) {
-            case .failure: return .failure
-            case .unavailable: return .unavailable
-            case .value(let items):
-                guard items.count <= maxSelection || name == kAXChildrenAttribute as String,
-                      items.count <= maxSubtreeNodes || name != kAXChildrenAttribute as String else { return .failure }
-                var result: [LiveNode] = []
-                for item in items {
-                    guard let node = element(item as CFTypeRef) else { return .failure }
-                    result.append(node)
-                }
-                return .value(result)
+            let remaining = deadline - now()
+            guard remaining > 0, remaining.isFinite else { return .failure }
+            AXUIElementSetMessagingTimeout(item, Float(min(0.008, remaining)))
+            var count: CFIndex = 0
+            let status = AXUIElementGetAttributeValueCount(item, name as CFString, &count)
+            guard valid() else { return .failure }
+            if status == .attributeUnsupported || status == .noValue { return .unavailable }
+            guard status == .success,
+                  boundedAttributeCount(Int(count), children: name == kAXChildrenAttribute as String) else { return .failure }
+            if count == 0 { return .value([]) }
+            let budget = deadline - now()
+            guard budget > 0, budget.isFinite else { return .failure }
+            AXUIElementSetMessagingTimeout(item, Float(min(0.008, budget)))
+            var raw: CFArray?
+            guard AXUIElementCopyAttributeValues(item, name as CFString, 0, count, &raw) == .success,
+                  valid(), let raw, CFArrayGetCount(raw) == count else { return .failure }
+            var result: [LiveNode] = []
+            result.reserveCapacity(Int(count))
+            for index in 0..<Int(count) {
+                let item = CFArrayGetValueAtIndex(raw, index)
+                guard let node = element(unsafeBitCast(item, to: CFTypeRef.self)) else { return .failure }
+                result.append(node)
             }
+            return .value(result)
         }
 
         func focused() -> LiveNode? {

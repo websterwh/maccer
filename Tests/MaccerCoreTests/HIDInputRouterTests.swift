@@ -176,4 +176,81 @@ final class HIDInputRouterTests: XCTestCase {
         XCTAssertTrue(router.process(route: .button, device: 2, usage: 1, value: 0, context: app).isEmpty)
         XCTAssertEqual(router.removeDevice(1), [.keyboard(.init())])
     }
+
+    func testAuxiliaryDuplicateAndReleaseDoNotInterruptTranslatedPointer() {
+        var router = HIDInputRouter(rules: [rule])
+        _ = router.process(route: .consumer, device: 3, usage: 0xe9, value: 1, context: app)
+        _ = router.process(route: .keyboard, device: 1, usage: 224, value: 1, context: app)
+        _ = router.process(route: .button, device: 2, usage: 1, value: 1, context: app)
+        XCTAssertTrue(router.process(route: .consumer, device: 3, usage: 0xe9, value: 1, context: app).isEmpty)
+        XCTAssertTrue(router.process(route: .system, device: 4, usage: 0x81, value: 0, context: app).isEmpty)
+        XCTAssertEqual(router.process(route: .consumer, device: 3, usage: 0xe9, value: 0, context: app),
+                       [.auxiliary(.consumer([]))])
+        XCTAssertEqual(router.process(route: .x, device: 2, usage: 0x30, value: 3, context: app),
+                       [.auxiliary(.pointer(.init(buttons: 1, x: 3)))])
+        XCTAssertEqual(router.process(route: .button, device: 2, usage: 1, value: 0, context: app),
+                       [.auxiliary(.pointer(.init())), .keyboard(.init(modifiers: 1))])
+    }
+
+    func testTerminalNeutralizationAfterFailureClearsAllOwnership() {
+        var router = HIDInputRouter(rules: [rule])
+        _ = router.process(route: .keyboard, device: 1, usage: 224, value: 1, context: app)
+        _ = router.process(route: .keyboard, device: 2, usage: 4, value: 1, context: app)
+        _ = router.process(route: .button, device: 3, usage: 1, value: 1, context: app)
+        _ = router.process(route: .consumer, device: 4, usage: 0xe9, value: 1, context: app)
+        _ = router.process(route: .system, device: 4, usage: 0x81, value: 1, context: app)
+        XCTAssertTrue(router.process(route: .button, device: 3, usage: 33, value: 1, context: app).isEmpty)
+        XCTAssertTrue(router.failed)
+        XCTAssertEqual(router.terminate(), [.auxiliary(.pointer(.init())), .keyboard(.init()),
+                                            .auxiliary(.consumer([])), .auxiliary(.system([]))])
+        XCTAssertTrue(router.terminated)
+        XCTAssertFalse(router.requiresFreshMotionContext)
+        XCTAssertTrue(router.terminate().isEmpty)
+        XCTAssertTrue(router.process(route: .keyboard, device: 1, usage: 4, value: 1, context: app).isEmpty)
+        XCTAssertTrue(router.removeDevice(4).isEmpty)
+        XCTAssertTrue(router.advance(context: terminal).isEmpty)
+    }
+
+    func testMixedDeviceTerminalRecoveryStress() {
+        // Fixed seed, no device IO, 100000 deterministic mixed input
+        // transitions including duplicate values, focus change and removal.
+        var seed: UInt64 = 0x123456789abcdef0
+        func next() -> UInt64 {
+            seed = seed &* 6364136223846793005 &+ 1
+            return seed >> 32
+        }
+        let neutral: [HIDOutputReport] = [.auxiliary(.pointer(.init())), .keyboard(.init()),
+                                          .auxiliary(.consumer([])), .auxiliary(.system([]))]
+        let mapping = RemapRule(title: "Fn output", input: Stroke(code: 0, modifiers: Modifiers.control),
+                                actions: [Action(stroke: Stroke(code: 123, modifiers: Modifiers.fn | Modifiers.control))])
+        for session in 0..<1000 {
+            var router = HIDInputRouter(rules: [rule, mapping])
+            for step in 0..<100 {
+                let device = next() % 4 + 1
+                let context = next() % 4 == 0 ? terminal : app
+                let down = Int64(next() % 2)
+                let result: [HIDOutputReport]
+                switch next() % 7 {
+                case 0: result = router.process(route: .keyboard, device: device, usage: 224, value: down, context: context, now: Double(session * 100 + step))
+                case 1: result = router.process(route: .keyboard, device: device, usage: 4, value: down, context: context, now: Double(session * 100 + step))
+                case 2: result = router.process(route: .button, device: device, usage: UInt16(next() % 3 + 1), value: down, context: context)
+                case 3: result = router.process(route: .consumer, device: device, usage: 0xe9, value: down, context: context)
+                case 4: result = router.process(route: .system, device: device, usage: 0x81, value: down, context: context)
+                case 5: result = router.process(route: .wheel, device: device, usage: 0x38, value: Int64(next() % 3) - 1, context: context)
+                default: result = router.removeDevice(device)
+                }
+                XCTAssertFalse(router.failed)
+                for report in result {
+                    if case .keyboard(let keyboard) = report {
+                        XCTAssertLessThanOrEqual(keyboard.keys.count, 32)
+                        XCTAssertEqual(keyboard.keys, Array(Set(keyboard.keys)).sorted())
+                    }
+                }
+            }
+            XCTAssertEqual(router.terminate(), neutral)
+            XCTAssertTrue(router.terminated)
+            XCTAssertFalse(router.requiresFreshMotionContext)
+            XCTAssertTrue(router.advance(context: app).isEmpty)
+        }
+    }
 }

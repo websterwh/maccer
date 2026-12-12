@@ -98,6 +98,32 @@ final class FinderSelectionAuthorityTests: XCTestCase {
         }
     }
 
+    func testBoundedAXArrayRequestCountsRejectOversizedResponses() {
+        for count in [-1, 25, 64, 65, Int.max] {
+            XCTAssertEqual(FinderSelectionAuthority.boundedAttributeCount(count, children: true),
+                           count >= 0 && count <= 24, "AXChildren count \(count)")
+            XCTAssertEqual(FinderSelectionAuthority.boundedAttributeCount(count, children: false),
+                           count >= 0 && count <= 64, "AXSelectedRows/Children count \(count)")
+        }
+        XCTAssertTrue(FinderSelectionAuthority.boundedAttributeCount(0, children: true))
+        XCTAssertTrue(FinderSelectionAuthority.boundedAttributeCount(24, children: true))
+        XCTAssertTrue(FinderSelectionAuthority.boundedAttributeCount(64, children: false))
+    }
+
+    func testOversizedOrNonCanonicalURLCannotAuthenticateFinderSelection() throws {
+        try fixture { directory in
+            let path = String(repeating: "a", count: Int(MAXPATHLEN) + 8)
+            XCTAssertNil(FinderSelectionAuthority.localPathBytes(
+                URL(fileURLWithPath: directory.appendingPathComponent(path).path)))
+            for raw in ["file:///tmp/a//b", "file:///tmp/a/%2F", "file:///tmp/%2E%2E/b",
+                        "file:///tmp/a%2fb", "file:///tmp/a%00b"] {
+                guard let url = URL(string: raw) else { continue }
+                XCTAssertNil(FinderSelectionAuthority.localPathBytes(url), raw)
+                XCTAssertFalse(FinderSelectionAuthority.sameFileURLs([url], [url]), raw)
+            }
+        }
+    }
+
     func testSidebarUnknownAndTextRoleCannotAuthorizeSelection() {
         func safe(_ role: String, subrole: String? = nil, identifier: String? = nil) -> Bool {
             FinderSelectionAuthority.safeStructuralRole(role, subrole: subrole, identifier: identifier)

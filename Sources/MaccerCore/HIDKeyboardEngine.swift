@@ -392,16 +392,22 @@ public struct HIDKeyboardEngine {
     /// Preflight an entire one-shot sequence before mutating variables or
     /// emitting any reports. A collision with an already held output cannot
     /// be represented as an independent press in a single HID report.
-    private func canExecute(_ actions: [Action], inputUsage: UInt16) -> Bool {
+    private func canExecute(_ actions: [Action], consuming: UInt64, inputUsage: UInt16) -> Bool {
         guard actions.count <= 32 else { return false }
         for action in actions where action.kind == "stroke" {
             guard let s = action.stroke,
                   let usage = HIDKeyboardUsage.macCode(inputUsage) == s.code ? inputUsage : HIDKeyboardUsage.usage(s.code),
                   !report.keys.contains(usage), report.keys.count < 32 else { return false }
         }
-        // Changing a shared modifier during another held chord can trigger
-        // unintended autorepeat/shortcuts. Leave this input physical instead.
-        return !actions.contains(where: { $0.kind == "stroke" }) || report.keys.isEmpty
+        // A distinct key with the same global flags is representable even
+        // while another device holds a key. Only reject sequences that
+        // would change shared modifiers/Fn or collide with an output.
+        return report.keys.isEmpty || actions.allSatisfy { action in
+            if action.kind == "variable" { return true }
+            guard let stroke = action.stroke else { return false }
+            return modifierBits(consuming: consuming, adding: stroke.modifiers | (stroke.sides ?? 0)) == report.modifiers &&
+                (stroke.modifiers & Modifiers.fn != 0) == report.fn
+        }
     }
 
     private mutating func execute(_ actions: [Action], consuming: UInt64,
@@ -474,7 +480,7 @@ public struct HIDKeyboardEngine {
         if let pending = deferred {
             if pending.device == device && pending.usage == usage {
                 if down { return result } // duplicate report, not a new tap
-                if !pending.cancelled && enabled && canExecute(pending.rule.alone, inputUsage: usage) {
+                if !pending.cancelled && enabled && canExecute(pending.rule.alone, consuming: 0, inputUsage: usage) {
                     deferred = nil
                     execute(pending.rule.alone, consuming: 0, inputUsage: usage, into: &result)
                     return result
@@ -506,7 +512,7 @@ public struct HIDKeyboardEngine {
                     : key
                 appendHold(requested, into: &result)
             case .sequence(let actions, let consumed):
-                if canExecute(actions, inputUsage: usage),
+                if canExecute(actions, consuming: consumed, inputUsage: usage),
                    !pointerButtonsDown || preservesPointerModifiers(actions, consuming: consumed) {
                     execute(actions, consuming: consumed, inputUsage: usage, into: &result)
                     held.append(Held(device: device, input: usage, output: nil, consumed: 0, target: 0, mapped: false))

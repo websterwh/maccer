@@ -250,16 +250,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshMenu()
             return
         }
-        let readiness = RemappingReadiness(accessibility: AXIsProcessTrusted(),
-                                            listening: CGPreflightListenEventAccess(),
-                                            posting: CGPreflightPostEventAccess())
-        let protected = InputSafety.excludedApplication(NSWorkspace.shared.frontmostApplication?.bundleIdentifier) || IsSecureEventInputEnabled()
+        let readiness = NativeSafetyProbe.readiness()
+        let protected = NativeSafetyProbe.protectedApplicationOrUnknown() || NativeSafetyProbe.secureInputActiveOrUnknown()
         // Secure Input can suppress events without an activation notification.
         // Treat this as suspension, not an irreversible tap interruption.
         if !readiness.authorized || protected { tap.stop() }
         else { tap.reconcileDisabledTap() }
         if readiness.authorized && !protected && !tap.interrupted && !tap.isRunning { _ = tap.start() }
-        refreshMenu(readiness: readiness)
+        refreshMenu(readiness: readiness, knownProtected: protected)
         if tap.interrupted {
             permissionRetry?.invalidate(); permissionRetry = nil
         } else if permissionRetry == nil {
@@ -270,7 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 guard !self.menuTracking else { return }
-                if !self.tap.isRunning || IsSecureEventInputEnabled() {
+                if !self.tap.isRunning || NativeSafetyProbe.secureInputActiveOrUnknown() {
                     self.checkPermissions()
                 }
             }
@@ -280,13 +278,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func refreshMenu(readiness: RemappingReadiness? = nil) {
+    private func refreshMenu(readiness: RemappingReadiness? = nil, knownProtected: Bool? = nil) {
         // Rebuilding submenus while the menu is tracking can invalidate the
         // user's current click or selected item.
         guard !menuTracking else { return }
-        let ax = readiness?.accessibility ?? AXIsProcessTrusted()
-        let listen = readiness?.listening ?? CGPreflightListenEventAccess()
-        let post = readiness?.posting ?? CGPreflightPostEventAccess()
+        let statusReadiness = readiness ?? NativeSafetyProbe.readiness()
+        let ax = statusReadiness.accessibility
+        let listen = statusReadiness.listening
+        let post = statusReadiness.posting
+        let protected = tap.isRunning && (knownProtected ?? NativeSafetyProbe.secureInputActiveOrUnknown())
         if independentHIDMode {
             status.title = previewRecovery?.observedHelper == true ? "Independent HID preview — hardware session" : "Independent HID preview — awaiting authorization"
         } else if externalMode {
@@ -306,7 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 status.title = "Remapping paused"
             } else if !tap.scope.systemWide && selectedApps.isEmpty && !ruleStore.rules.contains(where: \.enabled) {
                 status.title = "Choose applications to enable remapping"
-            } else if IsSecureEventInputEnabled() {
+            } else if protected {
                 status.title = "Secure Input — keyboard remaps may be unavailable"
             } else {
                 status.title = "Remapping active"
@@ -343,7 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
         login.isEnabled = true
         loginSettings.isHidden = nativeStatus != .requiresApproval
-        let needsAttention = !externalMode && (!ax || !post || !listen || (tap.enabled && (!tap.isRunning || IsSecureEventInputEnabled())))
+        let needsAttention = !externalMode && (!ax || !post || !listen || (tap.enabled && (!tap.isRunning || protected)))
         let symbol = needsAttention ? "exclamationmark.triangle" : "cursorarrow.click"
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Maccer: " + status.title)
         statusItem.button?.image?.isTemplate = true
@@ -512,9 +512,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             previewTimer?.invalidate(); previewTimer = nil
             return
         }
-        if sessionPermit != nil && (!sessionActive || sleeping || !AXIsProcessTrusted() ||
-                                     !CGPreflightListenEventAccess() || !CGPreflightPostEventAccess() ||
-                                     IsSecureEventInputEnabled()) {
+        if sessionPermit != nil && (!sessionActive || sleeping || !NativeSafetyProbe.readiness().authorized ||
+                                     NativeSafetyProbe.secureInputActiveOrUnknown()) {
             revokeHIDSession()
         }
         let lease = HIDBackendLock()
