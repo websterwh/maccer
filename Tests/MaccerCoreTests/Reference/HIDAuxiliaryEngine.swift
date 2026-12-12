@@ -1,3 +1,7 @@
+// Test-only reference model. Never linked into Maccer.
+#if SWIFT_PACKAGE
+@testable import MaccerCore
+#endif
 import Foundation
 
 /// Only report forms represented by the pinned virtual HID descriptor.

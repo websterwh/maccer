@@ -4,6 +4,27 @@ import XCTest
 final class ClickRemapperTests: XCTestCase {
     private var engine = ClickRemapper()
 
+    func testControlFromEitherKeyboardOnPrimaryPointer() {
+        for side: UInt64 in [0, 1, 0x2000, 0x2001] {
+            let raw = Modifiers.control | Modifiers.shift | 2 | side
+            let input = Stroke(kind: "mouse", code: 0, modifiers: ClickRemapper.pointerModifiers(raw), sides: raw & Modifiers.sideMask)
+            let output = ClickRemapper.commandClick(input)
+            XCTAssertEqual(output.modifiers, Modifiers.command | Modifiers.shift)
+            XCTAssertEqual(output.sides, 2 | (side & 0x2000 == 0 ? 8 : 16))
+        }
+        XCTAssertEqual(ClickRemapper.pointerModifiers(0x2000), Modifiers.control)
+        XCTAssertEqual(ClickRemapper.pointerModifiers(1 | 32), Modifiers.control | Modifiers.option)
+    }
+
+    func testNewTapAfterLostReleaseStartsAnotherGesture() {
+        var state = NativePhysicalOwnership()
+        let primary = Stroke(kind: "mouse", code: 0)
+        XCTAssertTrue(state.down(primary))
+        XCTAssertTrue(state.down(primary))
+        XCTAssertTrue(state.up(primary))
+        XCTAssertTrue(state.isNeutral)
+    }
+
     private func event(_ phase: ClickRemapper.Phase, control: Bool = true,
                        command: Bool = false, option: Bool = false,
                        enabled: Bool = true, inScope: Bool = true) -> Bool {

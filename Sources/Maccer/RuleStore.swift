@@ -135,7 +135,7 @@ final class RuleStore: ObservableObject {
             let panel = NSOpenPanel()
             panel.title = "Import Maccer rules"
             panel.prompt = "Import"
-            panel.message = "Choose one or more Maccer or Karabiner JSON files."
+            panel.message = "Choose one or more JSON rule files."
             panel.allowedContentTypes = [.json]
             panel.allowsMultipleSelection = true
             panel.canChooseFiles = true

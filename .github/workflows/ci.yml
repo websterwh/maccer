@@ -61,7 +61,8 @@ jobs:
       - name: Verify architectures
         run: |
           lipo dist/Maccer.app/Contents/MacOS/Maccer -verify_arch arm64 x86_64
-          lipo dist/Maccer.app/Contents/Helpers/MaccerHIDPilot -verify_arch arm64 x86_64
+          test ! -e dist/Maccer.app/Contents/Helpers
+          test "$(find dist/Maccer.app/Contents -type f -perm -111 | wc -l)" -eq 1
           codesign --verify --deep --strict dist/Maccer.app
       - uses: actions/upload-artifact@v4
         with:

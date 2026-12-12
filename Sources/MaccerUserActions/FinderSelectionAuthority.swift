@@ -100,7 +100,7 @@ public enum FinderSelectionAuthority {
     }
 
     static func safeStructuralRole(_ name: String, subrole: String?, identifier: String?) -> Bool {
-        guard structuralRoles.contains(name), HIDUserActionPolicy.validFocusRole(name),
+        guard structuralRoles.contains(name), RuleContext.validFocusRole(name),
               !name.hasPrefix("AXText"), !deniedRoles.contains(name) else { return false }
         if let subrole, subrole.localizedCaseInsensitiveContains("source") ||
             subrole.localizedCaseInsensitiveContains("sidebar") || subrole == "AXUnknown" { return false }

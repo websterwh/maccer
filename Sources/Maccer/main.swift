@@ -3,7 +3,6 @@ import Carbon
 import ApplicationServices
 import CoreGraphics
 import ServiceManagement
-import UniformTypeIdentifiers
 import MaccerCore
 import MaccerUserActions
 import SwiftUI
@@ -37,14 +36,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let finderAutomationQueue = DispatchQueue(label: "com.websterwh.maccer.automation-permission", qos: .utility)
     private var sessionActive = true
     private var sleeping = false
-    private var previewRecovery: HIDPreviewRecovery?
-    private var previewTimer: Timer?
-    private var sessionPermit: HIDSessionPermit?
-    private var actionBroker: HIDUserActionBroker?
-    private let externalModeItem = NSMenuItem(title: "Use external HID remapper…", action: #selector(toggleExternalMode), keyEquivalent: "")
-    private let independentHIDItem = NSMenuItem(title: "Independent HID preview…", action: #selector(toggleIndependentHID), keyEquivalent: "")
-    private var independentHIDMode: Bool { defaults.bool(forKey: "independentHIDPreview") }
-    private var externalMode: Bool { independentHIDMode || defaults.bool(forKey: "externalHIDMode") }
     private let defaults = UserDefaults.standard
     private var statusItem: NSStatusItem!
     private let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -72,11 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.register(defaults: ["enabled": true, "systemWide": false, "automaticUpdateChecks": true, "automaticUpdateInstall": false])
         tap.enabled = defaults.bool(forKey: "enabled")
         tap.onInterrupted = { [weak self] in self?.checkPermissions() }
-        updater.installationAllowed = { [weak self] in self.map { !$0.independentHIDMode && $0.sessionActive && !$0.sleeping } ?? false }
+        updater.installationAllowed = { [weak self] in self.map { $0.sessionActive && !$0.sleeping } ?? false }
         tap.rules = ruleStore.rules
         ruleStore.onChange = { [weak self] rules in
             guard let self else { return }
-            self.revokeHIDSession()
             self.tap.cancelDeferredModifiers()
             self.tap.rules = rules
             self.refreshMenu()
@@ -95,16 +85,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         enabled.target = self
         menu.addItem(enabled)
-        let backend = NSMenuItem(title: "Input backend", action: nil, keyEquivalent: "")
-        let backendMenu = NSMenu(title: "Input backend")
-        backendMenu.autoenablesItems = false
-        independentHIDItem.target = self
-        backendMenu.addItem(independentHIDItem)
-        externalModeItem.target = self
-        backendMenu.addItem(externalModeItem)
-        add("Export enabled rules for Karabiner…", #selector(exportKarabiner), to: backendMenu)
-        backend.submenu = backendMenu
-        menu.addItem(backend)
         scopeMenu.autoenablesItems = false
         scopeItem.submenu = scopeMenu
         menu.addItem(scopeItem)
@@ -146,7 +126,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceWillSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceSessionChanged(_:)), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceSessionChanged(_:)), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
-        if independentHIDMode { beginPreviewRecovery(window: 0) }
         refreshLoginState()
         refreshFinderAutomationStatus()
         checkPermissions()
@@ -154,8 +133,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         permissionRetry?.invalidate()
-        previewTimer?.invalidate()
-        revokeHIDSession()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         tap.stop()
         if instanceLock >= 0 { close(instanceLock); instanceLock = -1 }
@@ -223,13 +200,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func workspaceWillSleep(_ notification: Notification) {
         sleeping = true
-        revokeHIDSession()
         tap.stop()
     }
 
     @objc private func workspaceSessionChanged(_ notification: Notification) {
         sessionActive = notification.name == NSWorkspace.sessionDidBecomeActiveNotification
-        if !sessionActive { revokeHIDSession() }
         checkPermissions()
     }
 
@@ -247,7 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func checkPermissions() {
         guard statusItem != nil else { return }
-        if externalMode || !tap.enabled || tap.interrupted || sleeping || !sessionActive {
+        if !tap.enabled || tap.interrupted || sleeping || !sessionActive {
             tap.stop()
             permissionRetry?.invalidate(); permissionRetry = nil
         } else if permissionRetry == nil {
@@ -286,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let old = self.healthStatus
                 let running = self.tap.isRunning
                 self.healthStatus = fresh
-                if !self.externalMode && self.tap.enabled && !self.tap.interrupted &&
+                if self.tap.enabled && !self.tap.interrupted &&
                     !self.sleeping && self.sessionActive {
                     if fresh?.readiness.authorized == true && fresh?.protected == false {
                         self.tap.reconcileDisabledTap()
@@ -316,11 +291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let listen = statusReadiness.listening
         let post = statusReadiness.posting
         let protected = tap.isRunning && (healthStatus?.protected ?? true)
-        if independentHIDMode {
-            status.title = previewRecovery?.observedHelper == true ? "Independent HID preview — hardware session" : "Independent HID preview — awaiting authorization"
-        } else if externalMode {
-            status.title = "External HID remapper selected — Maccer tap stopped"
-        } else if !tap.enabled {
+        if !tap.enabled {
             status.title = "Remapping paused"
         } else if tap.interrupted {
             status.title = "Remapping stopped — retry in Permissions"
@@ -343,23 +314,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         enabled.title = tap.enabled ? "Pause remapping" : "Resume remapping"
         enabled.state = .off
-        enabled.isEnabled = !externalMode
-        scopeItem.isEnabled = !externalMode
-        externalModeItem.title = defaults.bool(forKey: "externalHIDMode") ? "Return to native Maccer…" : "Use external HID remapper…"
-        externalModeItem.state = defaults.bool(forKey: "externalHIDMode") ? .on : .off
-        externalModeItem.isEnabled = !independentHIDMode
-        independentHIDItem.title = independentHIDMode ? "End HID preview — return to native" : "Independent HID preview…"
-        independentHIDItem.state = independentHIDMode ? .on : .off
-        independentHIDItem.isEnabled = independentHIDMode || !defaults.bool(forKey: "externalHIDMode")
         scopeItem.title = tap.scope.systemWide ? "Ctrl-click scope: System-wide" : "Ctrl-click scope: Selected apps (\(selectedApps.count))"
         let scopeSignature = String(tap.scope.systemWide) + "|" + selectedApps.sorted { $0.key < $1.key }.map { $0.key + "=" + $0.value }.joined(separator: "|")
         if scopeMenuSignature != scopeSignature {
             scopeMenuSignature = scopeSignature
             rebuildScopeMenu()
         }
-        permissionHelp.isHidden = externalMode
-        permissionSectionStart.isHidden = externalMode
-        permissionSectionEnd.isHidden = externalMode
         permissionHelp.title = ax && listen && post ? "Permissions — Granted" : "Permissions — Attention needed"
         let permissionSignature = [ax, listen, post, tap.isRunning, tap.enabled].map { $0 ? "1" : "0" }.joined()
             + "|" + String(finderAutomationStatus ?? -1) + "|" + String(finderAutomationRequesting)
@@ -372,7 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.title = fallbackLoginEnabled ? "Launch at login (LaunchAgent)" : "Launch at login"
         login.isEnabled = true
         loginSettings.isHidden = nativeStatus != .requiresApproval
-        let needsAttention = !externalMode && (!ax || !post || !listen || (tap.enabled && (!tap.isRunning || protected)))
+        let needsAttention = (!ax || !post || !listen || (tap.enabled && (!tap.isRunning || protected)))
         let symbol = needsAttention ? "exclamationmark.triangle" : "cursorarrow.click"
         statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Maccer: " + status.title)
         statusItem.button?.image?.isTemplate = true
@@ -380,7 +340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshFinderAutomationStatus() {
-        guard !finderAutomationChecking, !finderAutomationRequesting, !independentHIDMode else { return }
+        guard !finderAutomationChecking, !finderAutomationRequesting else { return }
         finderAutomationChecking = true
         finderAutomationQueue.async { [weak self] in
             let result = FinderSelectionAuthority.automationStatus()
@@ -394,7 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func requestFinderAutomation() {
-        guard !finderAutomationRequesting, !externalMode, sessionActive, !sleeping else { return }
+        guard !finderAutomationRequesting, sessionActive, !sleeping else { return }
         finderAutomationRequesting = true
         refreshMenu()
         // This is the only invocation of the prompting API, reached by an
@@ -441,7 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let finderItem = NSMenuItem(title: finderTitle, action: #selector(requestFinderAutomation), keyEquivalent: "")
         finderItem.target = self
-        finderItem.isEnabled = finderAutomationStatus != 0 && !finderAutomationRequesting && !independentHIDMode
+        finderItem.isEnabled = finderAutomationStatus != 0 && !finderAutomationRequesting
         permissionMenu.addItem(finderItem)
         if tap.enabled && !tap.isRunning {
             permissionMenu.addItem(retry)
@@ -453,217 +413,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func toggleExternalMode() {
-        guard !independentHIDMode else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            if self.externalMode {
-                alert.messageText = "Return to the native Maccer backend?"
-                alert.informativeText = "Disable overlapping Karabiner or other external remaps first. Maccer does not change external profiles. Returning to native mode restores Maccer's own remapping preference."
-                alert.addButton(withTitle: "External remaps disabled — return")
-            } else {
-                alert.messageText = "Use an existing hardware remapper?"
-                alert.informativeText = "Maccer will stop its event tap completely, including after restart, to avoid duplicate remaps. Use your existing Karabiner profile for hardware-level remapping. Maccer rule edits will not automatically change that profile; export rules to review in Karabiner. No new driver or service is installed. The external remapper remains independent when Maccer quits."
-                alert.addButton(withTitle: "Stop Maccer and use external remapper")
-            }
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-            let next = !self.externalMode
-            if next { self.tap.stop() }
-            self.defaults.set(next, forKey: "externalHIDMode")
-            self.checkPermissions()
-        }
-    }
-
-    /// The root-only driver service requires user-authorized execution. The
-    /// app never elevates itself or installs a privileged background agent.
-    /// The bounded helper and native tap share a backend interlock.
-    @objc private func toggleIndependentHID() {
-        guard !finderAutomationRequesting else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if self.independentHIDMode {
-                let lease = HIDBackendLock()
-                self.revokeHIDSession()
-                guard lease.acquire() else {
-                    // The running helper sees the revoked session and exits.
-                    // The existing recovery timer waits for ownership release.
-                    return
-                }
-                lease.release()
-                self.endIndependentPreview()
-                return
-            }
-            guard !self.defaults.bool(forKey: "externalHIDMode"), !self.updater.isBusy else { return }
-            let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/MaccerHIDPilot")
-            guard FileManager.default.isExecutableFile(atPath: helper.path) else {
-                self.showHIDNotice("HID preview is not bundled", "This build has no independent HID helper. Native remapping is unchanged.")
-                return
-            }
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                let pipe = Pipe()
-                process.executableURL = helper
-                process.arguments = ["--list"]
-                process.standardOutput = pipe
-                process.standardError = FileHandle.nullDevice
-                do {
-                    try process.run()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    guard process.terminationStatus == 0 else { throw RuleError.invalid("Device enumeration failed") }
-                    let choices = String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { row -> (UInt64, String)? in
-                        let parts = row.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-                        guard parts.count == 2, let id = UInt64(parts[0]), id != 0 else { return nil }
-                        return (id, String(parts[1]).trimmingCharacters(in: .whitespaces))
-                    }
-                    DispatchQueue.main.async { [weak self] in self?.chooseHIDDevice(choices, helper: helper) }
-                } catch {
-                    DispatchQueue.main.async { [weak self] in self?.showHIDNotice("Could not list USB keyboards", "Native remapping is unchanged.") }
-                }
-            }
-        }
-    }
-
-    private func beginPreviewRecovery(window: TimeInterval = 120) {
-        previewTimer?.invalidate()
-        previewRecovery = HIDPreviewRecovery(now: ProcessInfo.processInfo.systemUptime, authorizationWindow: window)
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.reconcilePreview() }
-        previewTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-        reconcilePreview()
-    }
-
-    private func reconcilePreview() {
-        guard independentHIDMode, var recovery = previewRecovery else {
-            previewTimer?.invalidate(); previewTimer = nil
-            return
-        }
-        if sessionPermit != nil && (!sessionActive || sleeping || !NativeSafetyProbe.readiness().authorized ||
-                                     NativeSafetyProbe.secureInputActiveOrUnknown()) {
-            revokeHIDSession()
-        }
-        let lease = HIDBackendLock()
-        let available = lease.acquire()
-        lease.release()
-        let restore = recovery.shouldRestoreNative(leaseAvailable: available, now: ProcessInfo.processInfo.systemUptime,
-                                                   attempted: sessionPermit?.wasClaimed == true,
-                                                   authorizationEnded: sessionPermit == nil || sessionPermit?.isRevoked == true)
-        previewRecovery = recovery
-        if restore { endIndependentPreview() }
-    }
-
-    private func revokeHIDSession() {
-        actionBroker?.revoke()
-        actionBroker = nil
-        sessionPermit?.revoke()
-        sessionPermit = nil
-    }
-
-    private func endIndependentPreview() {
-        previewTimer?.invalidate(); previewTimer = nil
-        previewRecovery = nil
-        revokeHIDSession()
-        defaults.set(false, forKey: "independentHIDPreview")
-        tap.clearInterruption()
-        checkPermissions()
-    }
-
-    private func showHIDNotice(_ title: String, _ detail: String) {
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = detail
-        alert.runModal()
-    }
-
-    private func chooseHIDDevice(_ devices: [(UInt64, String)], helper: URL) {
-        guard !externalMode, !updater.isBusy else { return }
-        guard !devices.isEmpty else {
-            showHIDNotice("No eligible USB keyboards", "No supported external USB keyboard or pointer interfaces were found. Native remapping is unchanged.")
-            return
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Independent HID — supervised preview"
-        alert.informativeText = "Select up to four supported external USB keyboard/pointer interfaces, including at least one keyboard. Leave separate working keyboard and pointer recovery inputs unselected. Stop Karabiner Core-Service first. The preview lasts at most 15 seconds. Supported configured application and shell actions run only in your normal Maccer user session; Permanent Finder deletion is unavailable because macOS cannot atomically verify identity during removal. Maccer copies an administrator command but will not run it. Native remapping resumes when the helper exits or the authorization window expires."
-        let choices = NSStackView()
-        choices.orientation = .vertical
-        choices.alignment = .leading
-        let buttons = devices.map { id, name in NSButton(checkboxWithTitle: "\(name) — \(id)", target: nil, action: nil) }
-        buttons.forEach { choices.addArrangedSubview($0) }
-        alert.accessoryView = choices
-        alert.addButton(withTitle: "Pause native & copy command")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let selected = zip(devices, buttons).filter { $0.1.state == .on }.map { $0.0.0 }
-        guard (1...4).contains(selected.count), !updater.isBusy, !externalMode else { return }
-        let file = HIDBackendLock.openFile()
-        guard file >= 0 else {
-            showHIDNotice("Could not prepare backend interlock", "Native remapping is unchanged.")
-            return
-        }
-        close(file)
-        let rules = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Maccer/rules.json")
-        guard FileManager.default.fileExists(atPath: rules.path) else {
-            showHIDNotice("No saved rule file", "Save your Maccer rules before using the preview.")
-            return
-        }
-        func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        guard let permit = try? HIDSessionPermit(registryIDs: selected, rulesURL: rules, scope: tap.scope) else {
-            showHIDNotice("Could not authorize a hardware session", "Native remapping is unchanged.")
-            return
-        }
-        guard let broker = try? HIDUserActionBroker(permit: permit) else {
-            permit.revoke()
-            showHIDNotice("Could not prepare user-session actions", "Native remapping is unchanged.")
-            return
-        }
-        sessionPermit = permit
-        actionBroker = broker
-        defaults.set(true, forKey: "independentHIDPreview")
-        tap.stop()
-        checkPermissions()
-        beginPreviewRecovery()
-        let command = "/usr/bin/sudo " + quote(helper.path) + " --pilot " + selected.map(String.init).joined(separator: ",") + " " + quote(rules.path) + " " + quote(permit.token) + " " + quote(permit.scopeData.base64EncodedString())
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(command, forType: .string)
-        showHIDNotice("Preview command copied", "Paste the command in Terminal and approve it yourself within two minutes. Do not test with real credentials. Native remapping will recover automatically after the helper exits, or if no helper starts. You can also end the preview in the menu.")
-    }
-
-    @objc private func exportKarabiner() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            NSApp.activate(ignoringOtherApps: true)
-            do {
-                let result = try KarabinerExporter.encode(self.ruleStore.rules, scope: self.tap.scope)
-                let review = NSAlert()
-                review.messageText = "Export rules for external hardware remapping?"
-                review.informativeText = "This creates a Karabiner complex-modifications JSON asset. Review and import it in Karabiner yourself; it does not modify or activate any existing profile. Shell actions are included as configured. Backend behavior can differ."
-                if !result.omitted.isEmpty {
-                    review.informativeText += "\n\nOmitted for safety or incompatibility (\(result.omitted.count)):\n" + result.omitted.joined(separator: "\n")
-                }
-                review.addButton(withTitle: "Save JSON")
-                review.addButton(withTitle: "Cancel")
-                guard review.runModal() == .alertFirstButtonReturn else { return }
-                let panel = NSSavePanel()
-                panel.title = "Export Karabiner rules"
-                panel.nameFieldStringValue = "maccer-hardware.json"
-                panel.allowedContentTypes = [.json]
-                guard panel.runModal() == .OK, let url = panel.url else { return }
-                try result.data.write(to: url, options: .atomic)
-            } catch {
-                let alert = NSAlert(error: error)
-                alert.runModal()
-            }
-        }
-    }
-
     @objc private func toggleEnabled() {
-        guard !externalMode else { return }
         tap.enabled.toggle()
         if tap.enabled { tap.clearInterruption() }
         defaults.set(tap.enabled, forKey: "enabled")
@@ -671,7 +421,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func updateScope() {
-        if independentHIDMode { revokeHIDSession() }
         tap.scope = ApplicationScope(
             systemWide: defaults.bool(forKey: "systemWide"),
             identifiers: Set(selectedApps.keys)
@@ -789,7 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func retryTap() {
-        guard !externalMode && tap.enabled else { return }
+        guard tap.enabled else { return }
         tap.clearInterruption()
         checkPermissions()
     }

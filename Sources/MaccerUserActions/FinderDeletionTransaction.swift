@@ -1,10 +1,7 @@
 import Darwin
 import Foundation
 
-/// This module is linked only into the GUI app, never the privileged HID
-/// helper. It does not execute a shell, follow symlinks, or accept a path
-/// from the device helper. URLs must come from an authoritative Finder
-/// selection in the user's process.
+/// GUI-only transaction for verified Finder selections. No shell execution.
 public final class FinderDeletionTransaction {
     public struct Result: Equatable {
         public let removed: Int

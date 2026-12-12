@@ -1,3 +1,7 @@
+// Test-only reference model. Never linked into Maccer.
+#if SWIFT_PACKAGE
+@testable import MaccerCore
+#endif
 import Foundation
 
 /// Exact immutable application scope authorized for the bounded HID session.

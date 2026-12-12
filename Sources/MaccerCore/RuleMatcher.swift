@@ -76,7 +76,7 @@ public struct CompiledRule {
         guard validPatterns else { return false }
         let safeBundle = Self.literalSafe(bundle), safePath = Self.literalSafe(path)
         for (i,c) in rule.conditions.enumerated() {
-            guard HIDUserActionPolicy.isAppCondition(c) else { continue }
+            guard RuleContext.isAppCondition(c) else { continue }
             let found = regexes[i].0.contains { $0.matches(bundle, literalSafe: safeBundle) } ||
                         regexes[i].1.contains { $0.matches(path, literalSafe: safePath) }
             if found != (c.type == "frontmost_application_if") { return false }
@@ -94,7 +94,7 @@ public struct CompiledRule {
                 if (variable(c.name) == c.value) != (c.type == "variable_if") { return false }
             case "focused_nontext":
                 let role = variable("accessibility.focused_ui_element.role_string")
-                if !HIDUserActionPolicy.nonTextFocusRole(role) { return false }
+                if !RuleContext.nonTextFocusRole(role) { return false }
             default: return false
             }
         }
@@ -152,20 +152,20 @@ public struct OrderedRuleMatcher {
             // even if an earlier candidate already queried the focus role.
             // Failure cannot expose a lower-priority rule.
             let guardedRole: String?
-            if let guardedFocus, HIDFinderDeletionPolicy.supports(candidate.full.rule) {
+            if let guardedFocus, FinderDeletionPolicy.supports(candidate.full.rule) {
                 guard let role = guardedFocus(candidate.full.rule),
-                      HIDUserActionPolicy.validFocusRole(role) else { return .unavailable }
+                      RuleContext.validFocusRole(role) else { return .unavailable }
                 guardedRole = role
             } else { guardedRole = nil }
             var unavailable = false
             let matched = candidate.full.remainingConditionsMatch { name in
-                if name == HIDUserActionPolicy.focusVariable, let guardedRole { return guardedRole }
+                if name == RuleContext.focusVariable, let guardedRole { return guardedRole }
                 if let value = cache[name] { return value }
                 guard !unavailable, let value = variable(name) else {
                     unavailable = true
                     return "0"
                 }
-                if name == HIDUserActionPolicy.focusVariable && !HIDUserActionPolicy.validFocusRole(value) {
+                if name == RuleContext.focusVariable && !RuleContext.validFocusRole(value) {
                     unavailable = true
                     return "0"
                 }

@@ -1,3 +1,7 @@
+// Test-only reference model. Never linked into Maccer.
+#if SWIFT_PACKAGE
+@testable import MaccerCore
+#endif
 import Foundation
 
 public enum HIDOutputReport: Equatable {
@@ -250,8 +254,7 @@ public struct HIDInputRouter {
 
     /// Terminal local neutralization, including after invalid input or
     /// transport failure. A terminated router cannot process another event
-    /// or revive deferred actions. The hardware bridge separately attempts
-    /// these neutral report families before resetting the DriverKit client.
+    /// or revive deferred actions.
     @discardableResult
     public mutating func terminate() -> [HIDOutputReport] {
         guard !terminated else { return [] }

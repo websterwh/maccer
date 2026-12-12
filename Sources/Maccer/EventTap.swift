@@ -48,7 +48,7 @@ final class EventTap {
     private var lastPhysicalFlags: UInt64 = 0
     private var variables: [String: String] = [:]
     private var port: CFMachPort?
-    private let backendLock = HIDBackendLock()
+    private let backendLock = EventTapLock()
     private var source: CFRunLoopSource?
     private var remapper = ClickRemapper()
     private var physicalFnDown = false
@@ -152,7 +152,7 @@ final class EventTap {
 #else
         if isRunning { return true }
         let readiness = NativeSafetyProbe.readiness()
-        guard !suspending, readiness.mayRun(enabled: enabled, external: false, interrupted: interrupted),
+        guard !suspending, readiness.mayRun(enabled: enabled, interrupted: interrupted),
               canActivate else { return false }
         stop()
         guard backendLock.acquire() else { return false }
@@ -401,7 +401,7 @@ final class EventTap {
         case .leftMouseUp, .rightMouseUp, .otherMouseUp: phase = .up
         default: phase = .drag
         }
-        return (Stroke(kind: "mouse", code: code, modifiers: flags, sides: sides), phase)
+        return (Stroke(kind: "mouse", code: code, modifiers: ClickRemapper.pointerModifiers(event.flags.rawValue), sides: sides), phase)
     }
 
     private func variable(_ name: String, app: Foreground?, deadline: TimeInterval) -> String? {
@@ -787,10 +787,7 @@ final class EventTap {
             if remapper.isRemapping && !authorizeConsumption(startedAt: startedAt) { return event }
             let p: ClickRemapper.Phase = phase == .up ? .up : .drag
             if remapper.shouldRemap(p, control: false, command: false, option: false, enabled: enabled, inScope: false) {
-                var output = stroke
-                output.modifiers = (stroke.modifiers & ~Modifiers.control) | Modifiers.command
-                output.sides = (stroke.sides ?? 0) & ~Modifiers.sideBits(for: Modifiers.control)
-                return replacement(output, input: stroke, phase: phase, event: event)
+                return replacement(ClickRemapper.commandClick(stroke), input: stroke, phase: phase, event: event)
             }
             return event
         }
@@ -827,7 +824,7 @@ final class EventTap {
         if case .unavailable = matched { return event }
         if case .matched(let rule) = matched {
             guard let app, authorizeConsumption(startedAt: startedAt, expectedPID: app.pid) else { return event }
-            if HIDFinderDeletionPolicy.supports(rule) {
+            if FinderDeletionPolicy.supports(rule) {
                 guard let preparedDeletion else { return event }
                 held[key] = Held(output: nil, repeats: false)
                 finderAction.submit(preparedDeletion, startedAt: startedAt)
@@ -853,10 +850,7 @@ final class EventTap {
            remapper.shouldRemap(.down, control: stroke.modifiers & Modifiers.control != 0,
                command: stroke.modifiers & Modifiers.command != 0, option: stroke.modifiers & Modifiers.option != 0,
                enabled: enabled, inScope: scope.contains(app?.bundle)) {
-            var output = stroke
-            output.modifiers = (stroke.modifiers & ~Modifiers.control) | Modifiers.command
-            output.sides = (stroke.sides ?? 0) & ~Modifiers.sideBits(for: Modifiers.control)
-            return replacement(output, input: stroke, phase: phase, event: event)
+            return replacement(ClickRemapper.commandClick(stroke), input: stroke, phase: phase, event: event)
         }
         return event
     }

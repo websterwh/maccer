@@ -1,3 +1,7 @@
+// Test-only reference model. Never linked into Maccer.
+#if SWIFT_PACKAGE
+@testable import MaccerCore
+#endif
 import Foundation
 
 /// USB keyboard-page usages, independent of Quartz keyboard-event metadata.
@@ -150,7 +154,7 @@ public struct HIDKeyboardEngine {
         }) : []
         finderDeletionIDs = allowUserActions && allowFinderDeletion && focusResolver != nil
             ? Set(Dictionary(grouping: rules, by: \.id).compactMap { id, group in
-                group.count == 1 && HIDFinderDeletionPolicy.supports(group[0]) ? id : nil
+                group.count == 1 && FinderDeletionPolicy.supports(group[0]) ? id : nil
             }) : []
         self.focusResolver = focusResolver
     }

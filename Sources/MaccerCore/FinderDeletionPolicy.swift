@@ -4,7 +4,7 @@ import Foundation
 /// title, arbitrary script, or untrusted executable argument. The GUI-side
 /// implementation operates on verified Finder selection URLs instead of
 /// interpreting newline-delimited filenames in a shell.
-public enum HIDFinderDeletionPolicy {
+public enum FinderDeletionPolicy {
     public static let importedCommand = #"osascript -e 'tell application "Finder"' -e 'set out to ""' -e 'repeat with i in (get selection)' -e 'set out to out & POSIX path of (i as alias) & linefeed' -e 'end repeat' -e 'end tell' -e 'return out' | while IFS= read -r p; do case "$p" in ""|/|"$HOME"|"$HOME/") continue;; esac; rm -rf -- "$p"; done"#
 
     public static func supports(_ rule: RemapRule) -> Bool {
@@ -18,8 +18,8 @@ public enum HIDFinderDeletionPolicy {
         // conditions require a separately implemented authorization policy.
         let expected: [Condition] = [
             Condition(type: "frontmost_application_if", bundles: [#"^com\.apple\.finder$"#]),
-            Condition(type: "variable_unless", name: HIDUserActionPolicy.focusVariable, value: "0"),
-            Condition(type: "variable_unless", name: HIDUserActionPolicy.focusVariable, value: ""),
+            Condition(type: "variable_unless", name: RuleContext.focusVariable, value: "0"),
+            Condition(type: "variable_unless", name: RuleContext.focusVariable, value: ""),
             Condition(type: "focused_nontext")
         ]
         return rule.conditions.count == expected.count &&

@@ -1,3 +1,7 @@
+// Test-only reference model. Never linked into Maccer.
+#if SWIFT_PACKAGE
+@testable import MaccerCore
+#endif
 import Darwin
 import Foundation
 
@@ -53,7 +57,7 @@ public struct HIDUserActionPolicy {
             return CompiledRule(rule)
         }
         finderDeletionRules = groups.compactMapValues { group in
-            guard group.count == 1, let rule = group.first, HIDFinderDeletionPolicy.supports(rule) else { return nil }
+            guard group.count == 1, let rule = group.first, FinderDeletionPolicy.supports(rule) else { return nil }
             return CompiledRule(rule)
         }
         focusRules = groups.compactMapValues { group in
@@ -92,7 +96,7 @@ public struct HIDUserActionPolicy {
               let action = rule.actions.first, action.stroke == nil, action.lazy != true,
               !action.repeats, rule.conditions.allSatisfy(isAppCondition) else { return false }
         switch action.kind {
-        case "shell": return !action.value.isEmpty && action.value != HIDFinderDeletionPolicy.importedCommand
+        case "shell": return !action.value.isEmpty && action.value != FinderDeletionPolicy.importedCommand
         case "open": return !action.value.isEmpty
         case "displaySleep", "missionControl": return true
         default: return false

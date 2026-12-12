@@ -13,7 +13,7 @@ public struct RemappingReadiness {
 
     public var authorized: Bool { accessibility && listening && posting }
 
-    public func mayRun(enabled: Bool, external: Bool, interrupted: Bool) -> Bool {
-        authorized && enabled && !external && !interrupted
+    public func mayRun(enabled: Bool, interrupted: Bool) -> Bool {
+        authorized && enabled && !interrupted
     }
 }

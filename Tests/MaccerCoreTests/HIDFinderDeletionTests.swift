@@ -7,7 +7,7 @@ import XCTest
 final class HIDFinderDeletionTests: XCTestCase {
     private func rule(_ code: UInt16 = 117) -> RemapRule {
         var rule = RemapRule(title: "Delete fixture", input: Stroke(code: code, modifiers: Modifiers.shift),
-                             actions: [Action(kind: "shell", value: HIDFinderDeletionPolicy.importedCommand, repeats: false)])
+                             actions: [Action(kind: "shell", value: FinderDeletionPolicy.importedCommand, repeats: false)])
         rule.conditions = [
             Condition(type: "frontmost_application_if", bundles: ["^com\\.apple\\.finder$"]),
             Condition(type: "variable_unless", name: HIDUserActionPolicy.focusVariable, value: "0"),
@@ -20,18 +20,18 @@ final class HIDFinderDeletionTests: XCTestCase {
     func testExactRuleOnlyAndSeparateActionChannel() {
         let r = rule()
         let context = HIDApplicationContext(bundle: "com.apple.finder", path: "/System/Library/CoreServices/Finder.app", processID: 99)
-        XCTAssertTrue(HIDFinderDeletionPolicy.supports(r))
-        XCTAssertTrue(HIDFinderDeletionPolicy.supports(rule(51)))
+        XCTAssertTrue(FinderDeletionPolicy.supports(r))
+        XCTAssertTrue(FinderDeletionPolicy.supports(rule(51)))
         XCTAssertFalse(HIDUserActionPolicy.supports(r))
         var changed = r
         changed.actions[0].value += "; echo changed"
-        XCTAssertFalse(HIDFinderDeletionPolicy.supports(changed))
+        XCTAssertFalse(FinderDeletionPolicy.supports(changed))
         changed = r; changed.conditions.removeLast()
-        XCTAssertFalse(HIDFinderDeletionPolicy.supports(changed))
+        XCTAssertFalse(FinderDeletionPolicy.supports(changed))
         changed.conditions = [r.conditions[0]]
         XCTAssertFalse(HIDUserActionPolicy.supports(changed), "Removing safeguards must never grant generic shell execution")
         changed = r; changed.optional = Modifiers.command
-        XCTAssertFalse(HIDFinderDeletionPolicy.supports(changed))
+        XCTAssertFalse(FinderDeletionPolicy.supports(changed))
         let policy = HIDUserActionPolicy(rules: [r])
         let request = HIDUserActionRequest(ruleID: r.id, context: context, issuedAt: 1, input: Stroke(code: 117, modifiers: Modifiers.shift, sides: 2), deviceID: 1, purpose: .finderDeletion)
         XCTAssertTrue(policy.authorizeFinderDeletion(request, current: context, focusRole: "AXOutline", now: 1.01))

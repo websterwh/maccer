@@ -103,7 +103,7 @@ struct SettingsView: View {
             .listStyle(.inset)
             .overlay {
                 if filtered.isEmpty {
-                    Text(store.rules.isEmpty ? "Import Karabiner JSON or create a new rule." : "No matching rules").foregroundStyle(.secondary).allowsHitTesting(false)
+                    Text(store.rules.isEmpty ? "Import JSON or create a new rule." : "No matching rules").foregroundStyle(.secondary).allowsHitTesting(false)
                 }
             }
             .onDeleteCommand { deleteSelection() }

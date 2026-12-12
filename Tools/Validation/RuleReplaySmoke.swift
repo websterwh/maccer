@@ -1,7 +1,7 @@
 import Foundation
 
 /// Read-only synthetic replay against a supplied native rules document.
-/// Neither Quartz nor IOHID is linked, and user-action requests are only
+/// No tap or device is opened, and user-action requests are only
 /// authorized in memory. No executable action or Finder transaction runs.
 @main
 struct RuleReplaySmoke {
@@ -84,7 +84,7 @@ struct RuleReplaySmoke {
                         return nil
                     }
                     guard requests.count == 1, let request = requests.first, request.ruleID == rule.id else { return false }
-                    if HIDFinderDeletionPolicy.supports(rule) {
+                    if FinderDeletionPolicy.supports(rule) {
                         guard policy.authorizeFinderDeletion(request, current: context, focusRole: role, now: request.issuedAt) else { return false }
                     } else {
                         guard policy.authorize(request, current: context, now: request.issuedAt) == action else { return false }
@@ -200,7 +200,7 @@ struct RuleReplaySmoke {
                                 reachable.insert(rule.id)
                                 let context = HIDApplicationContext(bundle: bundle, path: "/Applications/Fixture.app", capsLock: caps, processID: 42)
                                 if replay(rule, context: context, role: role, cutState: cutState, input: input, physicalBits: bits) {
-                                    if HIDFinderDeletionPolicy.supports(rule) { conditional.insert(rule.id) }
+                                    if FinderDeletionPolicy.supports(rule) { conditional.insert(rule.id) }
                                     else { simulated.insert(rule.id) }
                                 } else { failures.append(indexByID[rule.id] ?? -1) }
                                 break witness

@@ -10,6 +10,25 @@ public struct ClickRemapper {
 
     public init() {}
 
+    /// Mouse and trackpad events carry the session modifier state. Trust
+    /// this event, never the last keyboard or a cached flagsChanged event.
+    public static func pointerModifiers(_ raw: UInt64) -> UInt64 {
+        var modifiers = raw & Modifiers.all
+        for flag in [Modifiers.control, Modifiers.command, Modifiers.shift, Modifiers.option]
+            where raw & Modifiers.sideBits(for: flag) != 0 {
+            modifiers |= flag
+        }
+        return modifiers
+    }
+
+    public static func commandClick(_ input: Stroke) -> Stroke {
+        var result = input
+        result.modifiers = (input.modifiers & ~Modifiers.control) | Modifiers.command
+        let remaining = (input.sides ?? 0) & ~Modifiers.sideBits(for: Modifiers.control)
+        result.sides = remaining | ((input.sides ?? 0) & 0x2000 != 0 ? 16 : 8)
+        return result
+    }
+
     public mutating func shouldRemap(
         _ phase: Phase,
         control: Bool,

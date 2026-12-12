@@ -4,7 +4,7 @@ import CoreGraphics
 import MaccerCore
 
 // Deliberately link no production broker, launcher, Finder, or backend lock.
-struct HIDBackendLock {
+struct EventTapLock {
     func valid() -> Bool { false }
     func release() {}
 }
@@ -93,6 +93,32 @@ enum FocusedElementRole {
                         (result!.flags.rawValue & Modifiers.all) == target, "pointer ownership")
             }
         }
+        tap.scope = ApplicationScope(systemWide: true, identifiers: [])
+        func pointer(_ type: CGEventType, _ flags: UInt64, _ button: CGMouseButton = .left) -> UInt64 {
+            let event = CGEvent(mouseEventSource: source, mouseType: type,
+                                mouseCursorPosition: CGPoint(x: 42, y: 53), mouseButton: button)!
+            event.flags = CGEventFlags(rawValue: flags)
+            event.setIntegerValueField(.mouseEventClickState, value: 2)
+            let out = tap.simulate(event)
+            require(out?.type == type && out?.location == CGPoint(x: 42, y: 53) &&
+                    out?.getIntegerValueField(.mouseEventClickState) == 2, "pointer metadata")
+            return out!.flags.rawValue
+        }
+        for app in ["org.mozilla.nightly", "com.example.TrackpadFixture"] {
+            tap.fixtureBundle = app
+            for raw: UInt64 in [Modifiers.control, ctrl, Modifiers.control | 0x2000, 0x2000] {
+                for phase in [CGEventType.leftMouseDown, .leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+                    let out = pointer(phase, phase == .leftMouseDown ? raw : 0)
+                    require(out & (Modifiers.control | Modifiers.command | 0x2001) == Modifiers.command,
+                            "cross-keyboard click or early Control release")
+                }
+                require(pointer(.leftMouseDown, 0) & Modifiers.all == 0, "ordinary primary click")
+                _ = pointer(.leftMouseUp, 0)
+                require(pointer(.rightMouseDown, raw, .right) == raw, "secondary click")
+                _ = pointer(.rightMouseUp, 0, .right)
+            }
+        }
+        tap.fixtureBundle = "org.mozilla.firefox"
         send(55, cmd, .flagsChanged)
         tap.menuTracking = true
         tap.menuTracking = false
@@ -102,21 +128,6 @@ enum FocusedElementRole {
         tap.scope = ApplicationScope(systemWide: true, identifiers: [])
         send(55, 0, .flagsChanged)
         require(!mapped(49, Modifiers.command), "stale tap after scope transition")
-        // Shared physical consumer usages remain held until the final owner releases.
-        var router = HIDInputRouter(rules: rules, authorizedDevices: [11, 12])
-        let app = HIDApplicationContext(bundle: "org.mozilla.firefox", processID: 42)
-        func route(_ kind: HIDReportRoute, _ device: UInt64, _ usage: UInt16, _ value: Int64) -> [HIDOutputReport] {
-            router.process(route: kind, device: device, usage: usage, value: value, context: app)
-        }
-        require(route(.consumer, 11, 233, 1) == [.auxiliary(.consumer([233]))], "consumer down")
-        _ = route(.consumer, 12, 233, 1)
-        _ = route(.keyboard, 11, 224, 1)
-        require(route(.keyboard, 12, 4, 1).contains(.keyboard(.init(modifiers: 8, keys: [4]))), "two keyboard chord")
-        require(!route(.consumer, 11, 233, 0).contains(.auxiliary(.consumer([]))), "other consumer owner")
-        require(route(.consumer, 12, 233, 0).contains(.auxiliary(.consumer([]))), "final consumer up")
-        _ = router.removeDevice(11)
-        require(router.failed && route(.keyboard, 12, 4, 0).isEmpty, "lost device revocation")
-        require(router.terminate().contains(.keyboard(.init())) && router.terminate().isEmpty, "neutral shutdown")
         send(55, cmd, .flagsChanged)
         tap.rules = []
         send(55, 0, .flagsChanged)

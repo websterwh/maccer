@@ -122,7 +122,7 @@ final class ReleaseUpdater {
                 self.record("Update available: \(release.tag_name)")
                 guard manual || (self.timer != nil && self.schedule.canOffer(tag: release.tag_name, now: Date())) else { return }
                 guard self.installationAllowed() else {
-                    self.record("Update available: \(release.tag_name) — waiting for the hardware session to end")
+                    self.record("Update available: \(release.tag_name) — waiting for an active desktop session")
                     self.schedule.retrySoon(now: Date())
                     return
                 }

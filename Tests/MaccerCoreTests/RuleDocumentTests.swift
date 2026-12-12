@@ -14,7 +14,7 @@ final class RuleDocumentTests: XCTestCase {
         let imported = try RuleImporter.decode(JSONEncoder().encode(document))
         XCTAssertEqual(imported.rules, [a,b,c])
     }
-    func testGroupedKarabinerImport() throws {
+    func testGroupedComplexModificationImport() throws {
         let json = #"{"categories":[{"title":"Windows","rules":[{"description":"Copy","manipulators":[{"type":"basic","from":{"key_code":"c"},"to":[{"key_code":"v"}]}]}]}]}"#
         let result = try RuleImporter.decode(Data(json.utf8))
         XCTAssertTrue(result.warnings.isEmpty)

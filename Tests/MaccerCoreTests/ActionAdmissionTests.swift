@@ -38,7 +38,7 @@ final class ActionAdmissionTests: XCTestCase {
 
     private func finderRule() -> RemapRule {
         var r = RemapRule(title: "Guarded fixture", input: Stroke(code: 117, modifiers: Modifiers.shift),
-                          actions: [Action(kind: "shell", value: HIDFinderDeletionPolicy.importedCommand, repeats: false)])
+                          actions: [Action(kind: "shell", value: FinderDeletionPolicy.importedCommand, repeats: false)])
         r.conditions = [
             Condition(type: "frontmost_application_if", bundles: [#"^com\.apple\.finder$"#]),
             Condition(type: "variable_unless", name: HIDUserActionPolicy.focusVariable, value: "0"),
@@ -50,7 +50,7 @@ final class ActionAdmissionTests: XCTestCase {
 
     func testNativeGuardedSelectionCannotUseEarlierCachedRole() {
         let deletion = finderRule()
-        XCTAssertTrue(HIDFinderDeletionPolicy.supports(deletion))
+        XCTAssertTrue(FinderDeletionPolicy.supports(deletion))
         var earlier = RemapRule(title: "Earlier", input: deletion.input, actions: [Action(stroke: Stroke(code: 0))])
         earlier.conditions = [Condition(type: "variable_if", name: HIDUserActionPolicy.focusVariable, value: "AXButton")]
         let fallback = RemapRule(title: "Fallback", input: deletion.input, actions: [Action(stroke: Stroke(code: 51))])

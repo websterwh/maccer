@@ -7,8 +7,8 @@ import Foundation
 import MaccerCore
 import MaccerUserActions
 
-/// Both backends use the same GUI-only selection and filesystem transaction.
-/// Neither accepts path arguments from the keyboard helper or invokes the
+/// The native tap uses a GUI-only selection and filesystem transaction.
+/// It never invokes the
 /// original newline-delimited permanent deletion shell command.
 enum GuardedFinderAction {
     static let admission = ActionAdmission()
@@ -46,7 +46,7 @@ enum GuardedFinderAction {
         var lastCheck: TimeInterval = -.infinity
         var allowed = false
         let result = transaction.execute(preStageAuthorized: {
-            let freshDeadline = min(operationDeadline, ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout)
+            let freshDeadline = min(operationDeadline, ProcessInfo.processInfo.systemUptime + 0.080)
             guard current(), let fresh = FinderSelectionAuthority.capture(processID: pid, deadline: freshDeadline),
                   latest.matches(fresh), transaction.stillMatchesSelection(fresh.urls) else { return false }
             return current() && ProcessInfo.processInfo.systemUptime < freshDeadline

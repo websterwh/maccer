@@ -1,9 +1,8 @@
 import Foundation
 import Darwin
 
-/// Cooperating backends hold this lock for the lifetime of their input
-/// interception. Never remove it: replacing the inode would defeat locking.
-final class HIDBackendLock {
+/// Keep exclusive ownership across restarts and upgrades. Never remove it: replacing the inode would defeat locking.
+final class EventTapLock {
     private var descriptor: Int32 = -1
     static let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Maccer/backend.lock")

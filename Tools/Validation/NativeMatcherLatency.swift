@@ -37,7 +37,7 @@ struct NativeMatcherLatency {
             let decision: String
             if matcher.couldMatch(input),
                case .matched(let selected) = matcher.resolve(input, bundle: bundle, path: "/Applications/Fixture.app",
-                   variable: { $0 == HIDUserActionPolicy.focusVariable ? role : (i % 2 == 0 ? "1" : "0") }) {
+                   variable: { $0 == "accessibility.focused_ui_element.role_string" ? role : (i % 2 == 0 ? "1" : "0") }) {
                 decision = selected.id.uuidString
                 matched += 1
                 if let stroke = selected.actions.first?.stroke, stroke.kind == "key" {

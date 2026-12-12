@@ -13,7 +13,9 @@ public struct NativePhysicalOwnership {
     public mutating func down(_ input: Stroke, repeat isRepeat: Bool = false) -> Bool {
         let key = Stroke(kind: input.kind, code: input.code)
         let inserted = pressed.insert(key).inserted
-        return inserted && !isRepeat
+        // Each Quartz button-down starts a new gesture, including a tap
+        // after the preceding release was lost. Only keys autorepeat.
+        return input.kind == "mouse" || (inserted && !isRepeat)
     }
 
     @discardableResult

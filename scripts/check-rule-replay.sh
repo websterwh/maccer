@@ -7,5 +7,5 @@ if [[ "$(id -u)" == 0 || "$#" != 1 ]]; then
 fi
 out="$(mktemp -d "${TMPDIR:-/tmp}/maccer-rule-replay.XXXXXXXX")"
 trap 'rm -rf "$out"' EXIT
-swiftc -O -parse-as-library Sources/MaccerCore/*.swift Tools/HIDPilotTests/RuleReplaySmoke.swift -o "$out/replay"
+swiftc -O -parse-as-library Sources/MaccerCore/*.swift Tests/MaccerCoreTests/Reference/*.swift Tools/Validation/RuleReplaySmoke.swift -o "$out/replay"
 "$out/replay" "$1"

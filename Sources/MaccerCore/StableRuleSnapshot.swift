@@ -1,9 +1,7 @@
 import Darwin
 import Foundation
 
-/// Both sides of the HID boundary read a bounded, stable user-owned
-/// regular file, then independently hash the exact same bytes. A file
-/// replacement or in-place edit during the read is not a valid snapshot.
+/// Read a bounded user-owned rules file and reject concurrent changes.
 public enum StableRuleSnapshot {
     private struct Revision: Equatable {
         let device: dev_t

@@ -179,7 +179,7 @@ public enum RuleImporter {
             }
             return result
         }
-        guard let root = try JSONSerialization.jsonObject(with: data) as? Object else { throw RuleError.invalid("Expected a Karabiner rule file or a Maccer rule array") }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? Object else { throw RuleError.invalid("Expected a grouped JSON rule file or a Maccer rule array") }
         var groups: [(Object, String)] = []
         if let categories = root["categories"] as? [Object] {
             for category in categories {
@@ -214,7 +214,7 @@ public enum RuleImporter {
         guard ["key","mouse"].contains(r.input.kind), r.input.kind != "mouse" || r.input.code < 32,
               !r.actions.isEmpty || !r.alone.isEmpty, r.aloneTimeout > 0 else { throw RuleError.invalid("Invalid input or empty actions") }
         if r.input.kind == "key" && KeyCodes.isModifier(r.input.code) {
-            guard r.actions.count == 1, r.actions[0].stroke?.code == r.input.code, !r.alone.isEmpty else { throw RuleError.invalid("Standalone modifier replacement requires a HID backend") }
+            guard r.actions.count == 1, r.actions[0].stroke?.code == r.input.code, !r.alone.isEmpty else { throw RuleError.invalid("Standalone modifier replacement is unavailable in native mode") }
         }
         for c in r.conditions {
             guard ["frontmost_application_if","frontmost_application_unless","variable_if","variable_unless","focused_nontext"].contains(c.type) else { throw RuleError.invalid("Unsupported condition " + c.type) }
@@ -224,7 +224,7 @@ public enum RuleImporter {
             switch a.kind {
             case "stroke":
                 guard let s = a.stroke, ["key","mouse"].contains(s.kind), s.kind != "mouse" || s.code < 32 else { throw RuleError.invalid("Invalid output stroke") }
-                if s.kind == "key" && KeyCodes.isModifier(s.code) && r.alone.isEmpty { throw RuleError.invalid("Modifier output requires a HID backend") }
+                if s.kind == "key" && KeyCodes.isModifier(s.code) && r.alone.isEmpty { throw RuleError.invalid("Modifier output is unavailable in native mode") }
             case "open", "shell": guard !a.value.isEmpty else { throw RuleError.invalid("Empty action") }
             case "displaySleep", "missionControl": break
             case "variable": guard !a.name.isEmpty else { throw RuleError.invalid("Empty variable name") }
