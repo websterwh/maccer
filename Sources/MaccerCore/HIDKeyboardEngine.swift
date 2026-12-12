@@ -133,6 +133,18 @@ public struct HIDKeyboardEngine {
     public var physicalModifierBits: UInt8 { physicalModifiers }
     public private(set) var capacityExceeded = false
 
+    /// IOHID can deliver duplicate values and orphan releases. They are not
+    /// new keyboard input and must not interrupt an independent pointer hold.
+    func isMeaningfulInput(usage: UInt16, down: Bool, device: UInt64) -> Bool {
+        if let pending = deferred, pending.device == device, pending.usage == usage {
+            return !down
+        }
+        if let bit = HIDKeyboardUsage.modifierBit(usage) {
+            return (deviceModifiers[device, default: 0] & bit != 0) != down
+        }
+        return held.contains { $0.device == device && $0.input == usage } != down
+    }
+
     public init(rules: [RemapRule], allowUserActions: Bool = false, allowFinderDeletion: Bool = false,
                 focusResolver: ((HIDUserActionRequest) -> String?)? = nil) {
         // Preserve original priority even when a higher rule is unsupported.
@@ -418,6 +430,23 @@ public struct HIDKeyboardEngine {
         return result
     }
 
+    /// A real pointer press/scroll must see physical modifiers, but a mapped
+    /// key whose virtual flags already agree can continue to be held.
+    mutating func prepareForPointerInput() -> [HIDKeyboardReport] {
+        endConflictingMappedHolds(target: ModifierState(bits: physicalModifiers))
+        var result: [HIDKeyboardReport] = []
+        transition(to: desiredReport(), into: &result)
+        return result
+    }
+
+    private func preservesPointerModifiers(_ actions: [Action], consuming: UInt64) -> Bool {
+        actions.allSatisfy { action in
+            if action.kind == "variable" { return true }
+            guard let stroke = action.stroke, stroke.modifiers & Modifiers.fn == 0 else { return false }
+            return modifierBits(consuming: consuming, adding: stroke.modifiers | (stroke.sides ?? 0)) == physicalModifiers
+        }
+    }
+
     public mutating func removeDevice(_ device: UInt64) -> [HIDKeyboardReport] {
         // A disconnect is never a tap, including when another keyboard goes
         // away while a modifier is pending.
@@ -438,7 +467,8 @@ public struct HIDKeyboardEngine {
     /// usages from different devices have separate ownership. Ordinary held
     /// chords still rely on the OS for autorepeat; one-shot sequences do not.
     public mutating func process(usage: UInt16, down: Bool, context: HIDApplicationContext?, device: UInt64 = 0,
-                                 now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDKeyboardReport] {
+                                 now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                                 pointerButtonsDown: Bool = false) -> [HIDKeyboardReport] {
         guard usage >= 4 else { return [] }
         var result = advance(context: context, now: now)
         if let pending = deferred {
@@ -455,7 +485,7 @@ public struct HIDKeyboardEngine {
         if let bit = HIDKeyboardUsage.modifierBit(usage) {
             var bits = deviceModifiers[device, default: 0]
             guard (bits & bit != 0) != down else { return result }
-            if down, now.isFinite, let context, let rule = deferredRule(usage: usage, context: context) {
+            if down, !pointerButtonsDown, now.isFinite, let context, let rule = deferredRule(usage: usage, context: context) {
                 deferred = DeferredModifier(device: device, usage: usage, bit: bit, rule: rule, context: context, started: now)
                 return result
             }
@@ -468,9 +498,16 @@ public struct HIDKeyboardEngine {
             guard held.count < 32 else { capacityExceeded = true; return [] }
             switch mapping(usage, device: device, context: context, now: now) {
             case .hold(let key):
-                appendHold(key, into: &result)
+                // Unlike Quartz, the virtual HID reports share a modifier
+                // state. A same-flags mapping can coexist with a held mouse
+                // button; a translated chord cannot change that button's flags.
+                let requested = pointerButtonsDown && modifiers(for: key) != ModifierState(bits: physicalModifiers)
+                    ? Held(device: device, input: usage, output: usage, consumed: 0, target: 0, mapped: false)
+                    : key
+                appendHold(requested, into: &result)
             case .sequence(let actions, let consumed):
-                if canExecute(actions, inputUsage: usage) {
+                if canExecute(actions, inputUsage: usage),
+                   !pointerButtonsDown || preservesPointerModifiers(actions, consuming: consumed) {
                     execute(actions, consuming: consumed, inputUsage: usage, into: &result)
                     held.append(Held(device: device, input: usage, output: nil, consumed: 0, target: 0, mapped: false))
                 } else {
@@ -479,7 +516,7 @@ public struct HIDKeyboardEngine {
             case .userAction(let request):
                 // Never change application or launch a command in the middle
                 // of a held physical/synthetic key. Keep the ordinary input.
-                if report.keys.isEmpty, now.isFinite, userActions.isEmpty {
+                if !pointerButtonsDown, report.keys.isEmpty, now.isFinite, userActions.isEmpty {
                     userActions.append(request)
                     held.append(Held(device: device, input: usage, output: nil, consumed: 0, target: 0, mapped: false))
                 } else {

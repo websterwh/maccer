@@ -43,7 +43,7 @@ Imported rule sets may overlap. In particular, Windows-style shortcut packs can 
 
 ## Verification
 
-Run swift test. CI compiles, tests, verifies architectures and signs the app before uploading a ZIP. Manual checks on Sonoma: physical and tap-to-click, Ctrl+Shift+click, regular and secondary clicks, app scopes, keyboard copy/paste and repeats, recording, Finder text vs file focus, command tap, launch at login, and coexistence with Karabiner.
+Run swift test. CI compiles, tests, verifies architectures and signs the app before uploading a ZIP. Native matching compiles app conditions ahead of event-local focus/variable checks. Potentially blocking foreground, permission and focus queries run on bounded single-flight workers; a late or unavailable result cannot authorize a remap. No focus or application result is reused across input events. The event tap itself and operating system scheduling can still contribute latency. Manual checks on Sonoma: physical and tap-to-click, Ctrl+Shift+click, regular and secondary clicks, app scopes, keyboard copy/paste and repeats, recording, Finder text vs file focus, command tap, launch at login, and coexistence with Karabiner.
 
 ## Grouped rules and permission recovery
 

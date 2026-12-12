@@ -302,10 +302,25 @@ final class HIDSessionPermit {
     var wasClaimed: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         guard descriptor >= 0, issuedRecord.count >= 12 else { return false }
+        // A recovery hint must still be tied to the original, exclusively
+        // owned permit inode. A replaced path or edited/unlinked file must
+        // not trick native recovery into interpreting a forged marker as a
+        // genuine helper attempt. Unlike action authorization, a consumed
+        // permit remains evidence even after the helper has exited.
+        var file = stat(), named = stat()
+        guard fstat(descriptor, &file) == 0, lstat(url.path, &named) == 0,
+              file.st_dev == authorizedDevice, file.st_ino == authorizedInode,
+              named.st_dev == authorizedDevice, named.st_ino == authorizedInode,
+              file.st_uid == getuid(), file.st_nlink == 1,
+              file.st_mode & S_IFMT == S_IFREG, (file.st_mode & 0o777) == 0o600,
+              file.st_size == issuedRecord.count else { return false }
         var bytes = [UInt8](repeating: 0, count: issuedRecord.count)
         let count = bytes.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, $0.count, 0) }
+        let pid = bytes.dropFirst(max(0, bytes.count - 11)).prefix(10)
         return count == issuedRecord.count && bytes[0] == UInt8(ascii: "1") &&
             bytes.dropFirst().dropLast(11).elementsEqual(issuedRecord.dropFirst().dropLast(11)) &&
+            pid.count == 10 && pid.allSatisfy({ (48...57).contains($0) }) &&
+            (Int32(String(decoding: pid, as: UTF8.self)) ?? 0) > 0 &&
             bytes.last == UInt8(ascii: "\n")
     }
 
@@ -322,6 +337,7 @@ final class HIDSessionPermit {
         }
         Darwin.close(descriptor)
         descriptor = -1
+        authenticatedHelper = nil
     }
 
     deinit { revoke() }

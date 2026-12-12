@@ -7,8 +7,13 @@ on:
       - 'Tools/HIDPilot/**'
       - 'Tools/HIDDriverProbe/**'
       - 'Sources/MaccerCore/**'
+      - 'Sources/Maccer/HID*.swift'
+      - 'Sources/MaccerUserActions/**'
       - 'Tests/MaccerCoreTests/**'
+      - 'Tests/HIDPilot/**'
+      - 'Tools/HIDPilotTests/**'
       - 'scripts/build-hid-*.sh'
+      - 'scripts/check-hid-*.sh'
       - '.github/workflows/hid-preview.yml'
 permissions:
   contents: read
@@ -19,6 +24,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: swift test
       - run: ./scripts/build-hid-pilot.sh
+      - name: Verify synthetic dispatcher backpressure
+        run: bash scripts/check-hid-dispatcher.sh
       - name: Confirm privileged input cannot start without authorization
         shell: bash
         run: |

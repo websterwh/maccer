@@ -117,7 +117,7 @@ final class HIDUserActionBroker {
                                             processID: foreground.processIdentifier)
         if request.purpose == .focus {
             guard policy.authorizeFocus(request, current: context),
-                  let role = FocusedElementRole.read(app: foreground),
+                  let role = FocusedElementRole.read(processID: foreground.processIdentifier, deadline: deadline - 0.008),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground.processIdentifier,
                   isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled() else { deny(); return }
             _ = HIDActionSocket.sendFocusRole(role, fd: fd, deadline: deadline)
@@ -223,43 +223,59 @@ final class HIDUserActionBroker {
 /// An event-local AX query, shared by both backends. No cached or inferred
 /// non-text role, and no reading of the focused field's contents.
 enum FocusedElementRole {
-    static func read(app: NSRunningApplication) -> String? {
-        let ax = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(ax, 0.015)
+    private static let reader = BoundedFreshQuery<String>(label: "com.websterwh.maccer.focus-role", maximumWait: 0.045)
+
+    static func read(processID: pid_t, deadline: TimeInterval) -> String? {
+        reader.read(deadline: deadline) { limit in readUncached(processID: processID, deadline: limit) }
+    }
+
+    private static func readUncached(processID: pid_t, deadline: TimeInterval) -> String? {
+        func prepare(_ element: AXUIElement) -> Bool {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            return remaining > 0 && AXUIElementSetMessagingTimeout(element, Float(min(0.015, remaining))) == .success
+        }
+        let ax = AXUIElementCreateApplication(processID)
+        guard !IsSecureEventInputEnabled(), prepare(ax) else { return nil }
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(ax, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
         let element = unsafeBitCast(focused, to: AXUIElement.self)
         var focusedPID: pid_t = -1
         guard AXUIElementGetPid(element, &focusedPID) == .success,
-              focusedPID == app.processIdentifier else { return nil }
-        AXUIElementSetMessagingTimeout(element, 0.015)
+              focusedPID == processID, prepare(element) else { return nil }
         var role: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
               let name = role as? String, HIDUserActionPolicy.validFocusRole(name) else { return nil }
         // Protected fields can expose AXSecureTextField as the role rather
         // than AXTextField with a secure subrole. The existing rule matcher
         // treats AXText* as editable, so normalize both representations.
-        if name == "AXComboBox" || name == "AXSearchField" || name == "AXSecureTextField" ||
-            name.hasPrefix("AXText") { return "AXTextEditable" }
-        var subrole: CFTypeRef?
-        let subroleResult = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
-        if subroleResult == .success {
-            guard let subrole = subrole as? String else { return nil }
-            if subrole == "AXSecureTextField" || subrole.hasPrefix("AXText") { return "AXTextEditable" }
-        } else if subroleResult != .attributeUnsupported && subroleResult != .noValue {
-            return nil
+        var editable = name == "AXComboBox" || name == "AXSearchField" || name == "AXSecureTextField" || name.hasPrefix("AXText")
+        if !editable {
+            guard prepare(element) else { return nil }
+            var subrole: CFTypeRef?
+            let subroleResult = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+            if subroleResult == .success {
+                guard let subrole = subrole as? String else { return nil }
+                editable = subrole == "AXSecureTextField" || subrole.hasPrefix("AXText")
+            } else if subroleResult != .attributeUnsupported && subroleResult != .noValue {
+                return nil
+            }
         }
-        var settable: DarwinBoolean = false
-        let result = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable)
-        guard result == .success || result == .attributeUnsupported || result == .noValue else { return nil }
-        if result == .success && settable.boolValue { return "AXTextEditable" }
+        if !editable {
+            guard prepare(element) else { return nil }
+            var settable: DarwinBoolean = false
+            let result = AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable)
+            guard result == .success || result == .attributeUnsupported || result == .noValue else { return nil }
+            editable = result == .success && settable.boolValue
+        }
         var latest: CFTypeRef?
         guard !IsSecureEventInputEnabled(),
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == processID, prepare(ax),
               AXUIElementCopyAttributeValue(ax, kAXFocusedUIElementAttribute as CFString, &latest) == .success,
-              let latest, CFGetTypeID(latest) == AXUIElementGetTypeID(), CFEqual(focused, latest) else { return nil }
-        return name
+              let latest, CFGetTypeID(latest) == AXUIElementGetTypeID(), CFEqual(focused, latest),
+              !IsSecureEventInputEnabled(), NSWorkspace.shared.frontmostApplication?.processIdentifier == processID,
+              ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        return editable ? "AXTextEditable" : name
     }
 }
 

@@ -25,12 +25,17 @@ final class EventTap {
     var scope = ApplicationScope(systemWide: false, identifiers: [])
     var rules: [RemapRule] = [] {
         didSet {
-            index = Dictionary(grouping: rules.filter(\.enabled).map(CompiledRule.init)) {
-                Stroke(kind: $0.rule.input.kind, code: $0.rule.input.code)
-            }
+            matcher = OrderedRuleMatcher(rules)
         }
     }
-    private var index: [Stroke: [CompiledRule]] = [:]
+    private var matcher = OrderedRuleMatcher([])
+    private struct Foreground {
+        let pid: pid_t
+        let bundle: String
+        let path: String
+    }
+    private let foregroundReader = BoundedFreshQuery<Foreground>(label: "com.websterwh.maccer.foreground", maximumWait: 0.025)
+    private let permissionReader = BoundedFreshQuery<PermissionProbe>(label: "com.websterwh.maccer.permissions", maximumWait: 0.025)
     private var variables: [String: String] = [:]
     private var port: CFMachPort?
     private let backendLock = HIDBackendLock()
@@ -52,6 +57,10 @@ final class EventTap {
     private enum TimingPhase: String, CaseIterable {
         case callback, secureInput, authorization, accessibilityTrust, listenPermission, postPermission
         case foreground, matching, focus, delivery, posting, actions
+    }
+    private struct PermissionProbe {
+        let authorized: Bool
+        let timings: [(TimingPhase, UInt64)]
     }
     private struct TimingStats {
         var count: UInt64 = 0
@@ -243,11 +252,32 @@ final class EventTap {
             suspendForProtectedInput()
             return false
         }
-        guard (authorizedThisCallback || timed(.authorization, {
-            timed(.accessibilityTrust) { AXIsProcessTrusted() } &&
-            timed(.listenPermission) { CGPreflightListenEventAccess() } &&
-            timed(.postPermission) { CGPreflightPostEventAccess() }
-        })),
+        let authorized = authorizedThisCallback || timed(.authorization) {
+            let profile = timingEnabled
+            let probe = permissionReader.read(deadline: startedAt + 0.075) { deadline in
+                var durations: [(TimingPhase, UInt64)] = []
+                func check(_ phase: TimingPhase, _ body: () -> Bool) -> Bool {
+                    guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let result = body()
+                    if profile { durations.append((phase, DispatchTime.now().uptimeNanoseconds - start)) }
+                    return result
+                }
+                let allowed = check(.accessibilityTrust) { AXIsProcessTrusted() } &&
+                    check(.listenPermission) { CGPreflightListenEventAccess() } &&
+                    check(.postPermission) { CGPreflightPostEventAccess() }
+                return PermissionProbe(authorized: allowed, timings: durations)
+            }
+            if let probe {
+                for (phase, duration) in probe.timings { timing[phase, default: TimingStats()].record(duration) }
+            }
+            return probe?.authorized == true
+        }
+        if timed(.secureInput, { IsSecureEventInputEnabled() }) {
+            suspendForProtectedInput()
+            return false
+        }
+        guard authorized,
               !interrupted, !suspending, port != nil,
               InputSafety.withinCallbackBudget(elapsed: ProcessInfo.processInfo.systemUptime - startedAt) else {
             interrupt()
@@ -319,40 +349,33 @@ final class EventTap {
         return (Stroke(kind: "mouse", code: code, modifiers: flags, sides: sides), phase)
     }
 
-    private func variable(_ name: String, app: NSRunningApplication?) -> String {
+    private func variable(_ name: String, app: Foreground?, deadline: TimeInterval) -> String? {
         switch name {
         case "accessibility.focused_ui_element.role_string":
-            guard let app else { return "0" }
-            return timed(.focus) { FocusedElementRole.read(app: app) ?? "0" }
+            guard let app else { return nil }
+            return timed(.focus) { FocusedElementRole.read(processID: app.pid, deadline: deadline) }
         case "system.use_fkeys_as_standard_function_keys":
             return (UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["com.apple.keyboard.fnState"] as? Bool ?? false) ? "1" : "0"
         default: return variables[name] ?? "0"
         }
     }
 
-    private func match(_ input: Stroke, app: NSRunningApplication?) -> RemapRule? {
-        let key = Stroke(kind: input.kind, code: input.code)
-        guard let candidates = index[key] else { return nil }
-        // The running app is refreshed for every matching physical event.
-        // Resolve its path lazily on the first candidate that needs it, without
-        // scanning the full candidate list before evaluating priority.
-        let bundle = app?.bundleIdentifier ?? ""
-        var path: String?
-        var cache: [String: String] = [:]
-        for c in candidates where c.rule.matches(input) {
-            let needsPath = c.rule.conditions.contains { !$0.paths.isEmpty }
-            if needsPath && path == nil { path = app?.bundleURL?.path ?? "" }
-            // An unavailable path cannot authorize a path-unless rule or
-            // expose a lower-priority action.
-            if needsPath && path == "" { return nil }
-            if c.matches(input, bundle: bundle, path: path ?? "", variable: { name in
-                if let value = cache[name] { return value }
-                let value = self.variable(name, app: app)
-                cache[name] = value
-                return value
-            }) { return c.rule }
+    private func foreground(for input: Stroke, startedAt: TimeInterval) -> Foreground? {
+        let needsPath = matcher.needsPath(for: input)
+        return timed(.foreground) {
+            foregroundReader.read(deadline: startedAt + 0.030) { _ in
+                guard let app = NSWorkspace.shared.frontmostApplication,
+                      let bundle = app.bundleIdentifier, !bundle.isEmpty else { return nil }
+                return Foreground(pid: app.processIdentifier, bundle: bundle,
+                                  path: needsPath ? app.bundleURL?.path ?? "" : "")
+            }
         }
-        return nil
+    }
+
+    private func match(_ input: Stroke, app: Foreground?, startedAt: TimeInterval) -> OrderedRuleMatcher.Resolution {
+        matcher.resolve(input, bundle: app?.bundle ?? "", path: app?.path ?? "") { name in
+            self.variable(name, app: app, deadline: startedAt + 0.055)
+        }
     }
 
     private func makeEvent(_ stroke: Stroke, phase: Phase, original: CGEvent) -> CGEvent? {
@@ -477,11 +500,11 @@ final class EventTap {
         taps.removeAll()
     }
 
-    private func excludesRemapping(_ app: NSRunningApplication?) -> Bool {
-        menuTracking || InputSafety.excludedApplication(app?.bundleIdentifier)
+    private func excludesRemapping(_ app: Foreground?) -> Bool {
+        menuTracking || InputSafety.excludedApplication(app?.bundle)
     }
 
-    private func handleModifier(_ event: CGEvent, app: NSRunningApplication?, proxy: CGEventTapProxy?, startedAt: TimeInterval) -> CGEvent? {
+    private func handleModifier(_ event: CGEvent, app: Foreground?, proxy: CGEventTapProxy?, startedAt: TimeInterval) -> CGEvent? {
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags.rawValue
         let isDown: Bool
@@ -493,8 +516,8 @@ final class EventTap {
         if isDown {
             flushTaps(proxy)
             if enabled, !excludesRemapping(app),
-               let rule = timed(.matching, {
-                   match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app)
+               case .matched(let rule) = timed(.matching, {
+                   match(Stroke(code: code, modifiers: flags & Modifiers.all & ~Modifiers.command, sides: flags & Modifiers.sideMask), app: app, startedAt: startedAt)
                }),
                !rule.alone.isEmpty {
                 guard authorizeConsumption(startedAt: startedAt) else { return event }
@@ -584,8 +607,9 @@ final class EventTap {
             if event.getIntegerValueField(.keyboardEventKeycode) == 63 {
                 physicalFnDown = event.flags.rawValue & Modifiers.fn != 0
             }
-            if enabled && (!taps.isEmpty || index[Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))] != nil) {
-                let app = timed(.foreground) { NSWorkspace.shared.frontmostApplication }
+            let key = Stroke(code: UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)))
+            if enabled && (!taps.isEmpty || matcher.hasRules(for: key)) {
+                let app = foreground(for: key, startedAt: startedAt)
                 return handleModifier(event, app: app, proxy: proxy, startedAt: startedAt)
             }
             return event
@@ -628,26 +652,27 @@ final class EventTap {
             }
             return event
         }
-        guard phase == .down, enabled else {
+        guard phase == .down, enabled, !menuTracking else {
             return event
         }
         let legacyClick = stroke.kind == "mouse" && stroke.code == 0 && stroke.modifiers & Modifiers.control != 0 && stroke.modifiers & (Modifiers.command | Modifiers.option) == 0
         // Ordinary clicks and non-matching keystrokes should not perform
         // foreground-app IPC or accessibility queries in the input callback.
-        guard legacyClick || index[key]?.contains(where: { $0.rule.matches(stroke) }) == true else {
+        guard legacyClick || matcher.couldMatch(stroke) else {
             return event
         }
-        let app = timed(.foreground) { NSWorkspace.shared.frontmostApplication }
+        let app = foreground(for: stroke, startedAt: startedAt)
         // Keep the editor and macOS permission/authorization UI usable.
         if excludesRemapping(app) {
             return event
         }
-        let matched = timed(.matching) { match(stroke, app: app) }
+        let matched = timed(.matching) { match(stroke, app: app, startedAt: startedAt) }
         guard InputSafety.withinCallbackBudget(elapsed: ProcessInfo.processInfo.systemUptime - startedAt) else {
             interrupt()
             return event
         }
-        if let rule = matched {
+        if case .unavailable = matched { return event }
+        if case .matched(let rule) = matched {
             guard authorizeConsumption(startedAt: startedAt) else { return event }
             let extra = stroke.modifiers & ~rule.input.modifiers
             if rule.actions.count == 1, let output = rule.actions.first?.stroke {
@@ -667,7 +692,7 @@ final class EventTap {
            authorizeConsumption(startedAt: startedAt),
            remapper.shouldRemap(.down, control: stroke.modifiers & Modifiers.control != 0,
                command: stroke.modifiers & Modifiers.command != 0, option: stroke.modifiers & Modifiers.option != 0,
-               enabled: enabled, inScope: scope.contains(app?.bundleIdentifier)) {
+               enabled: enabled, inScope: scope.contains(app?.bundle)) {
             var output = stroke
             output.modifiers = (stroke.modifiers & ~Modifiers.control) | Modifiers.command
             output.sides = (stroke.sides ?? 0) & ~Modifiers.sideBits(for: Modifiers.control)

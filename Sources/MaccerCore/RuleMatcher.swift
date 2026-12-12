@@ -32,3 +32,68 @@ public struct CompiledRule {
         return true
     }
 }
+
+/// Ordered, event-local matching for the native backend. App conditions are
+/// checked before expensive focus/variable lookups. An unavailable variable
+/// is not a value that can satisfy a negative condition or expose a later
+/// rule. No application or focus results are cached across events.
+public struct OrderedRuleMatcher {
+    public enum Resolution {
+        case matched(RemapRule)
+        case noMatch
+        case unavailable
+    }
+    private struct Candidate {
+        let full: CompiledRule
+        let appOnly: CompiledRule
+        let needsPath: Bool
+        init(_ rule: RemapRule) {
+            full = CompiledRule(rule)
+            var appRule = rule
+            appRule.conditions = rule.conditions.filter(HIDUserActionPolicy.isAppCondition)
+            appOnly = CompiledRule(appRule)
+            needsPath = rule.conditions.contains { !$0.paths.isEmpty }
+        }
+    }
+
+    private let index: [Stroke: [Candidate]]
+    private let pathKeys: Set<Stroke>
+
+    public init(_ rules: [RemapRule]) {
+        index = Dictionary(grouping: rules.filter(\.enabled).map(Candidate.init)) {
+            Stroke(kind: $0.full.rule.input.kind, code: $0.full.rule.input.code)
+        }
+        pathKeys = Set(index.compactMap { key, candidates in
+            candidates.contains(where: \.needsPath) ? key : nil
+        })
+    }
+
+    private func key(_ input: Stroke) -> Stroke { Stroke(kind: input.kind, code: input.code) }
+    public func hasRules(for input: Stroke) -> Bool { index[key(input)] != nil }
+    public func needsPath(for input: Stroke) -> Bool { pathKeys.contains(key(input)) }
+    public func couldMatch(_ input: Stroke) -> Bool {
+        index[key(input)]?.contains { $0.full.rule.matches(input) } == true
+    }
+
+    public func resolve(_ input: Stroke, bundle: String, path: String,
+                        variable: (String) -> String?) -> Resolution {
+        var cache: [String: String] = [:]
+        for candidate in index[key(input)] ?? [] where candidate.full.rule.matches(input) {
+            if candidate.needsPath && path.isEmpty { return .unavailable }
+            guard candidate.appOnly.matches(input, bundle: bundle, path: path, variable: { _ in "0" }) else { continue }
+            var unavailable = false
+            let matched = candidate.full.matches(input, bundle: bundle, path: path) { name in
+                if let value = cache[name] { return value }
+                guard !unavailable, let value = variable(name) else {
+                    unavailable = true
+                    return "0"
+                }
+                cache[name] = value
+                return value
+            }
+            if unavailable { return .unavailable }
+            if matched { return .matched(candidate.full.rule) }
+        }
+        return .noMatch
+    }
+}

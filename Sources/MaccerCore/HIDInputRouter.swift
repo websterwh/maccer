@@ -40,6 +40,10 @@ public struct HIDInputRouter {
     private let pointerRules: [UInt16: [PointerCandidate]]
     private let scope: ApplicationScope
     private var gesture: Gesture?
+    // Physical input ownership is separate from virtual button ownership:
+    // a mapped left button and a real right button on the same device may
+    // produce the same output usage, but are not duplicate physical events.
+    private var physicalButtons: Set<Button> = []
     private var endedGestures: Set<Button> = []
     private var invalidInput = false
     public var failed: Bool { invalidInput || keyboard.capacityExceeded || auxiliary.failed }
@@ -126,39 +130,48 @@ public struct HIDInputRouter {
             guard (4...255).contains(usage), value == 0 || value == 1 else {
                 invalidInput = true; return []
             }
-            // A keyboard event can change global virtual modifier flags.
-            // End a mapped gesture before allowing that change.
-            var result = finishGesture(interrupted: true)
-            // While a physical button is down, do not replace its flags
-            // with a synthetic keyboard chord. Plain physical keys pass.
-            let wasEnabled = keyboard.enabled
-            if auxiliary.buttonMask != 0 { keyboard.enabled = false }
-            result += keyboard.process(usage: usage, down: value == 1, context: context, device: device, now: now).map(HIDOutputReport.keyboard)
+            var result = advance(context: context, now: now)
+            guard keyboard.isMeaningfulInput(usage: usage, down: value == 1, device: device) else { return result }
+            // A shared modifier translation must end before new keyboard
+            // input. Button-only mappings can coexist with a key, provided
+            // neither mapping changes the flags of the other held input.
+            if let g = gesture, g.baseline != g.target || HIDKeyboardUsage.modifierBit(usage) != nil {
+                result += finishGesture(interrupted: true)
+            }
+            result += keyboard.process(usage: usage, down: value == 1, context: context, device: device, now: now,
+                                       pointerButtonsDown: auxiliary.buttonMask != 0).map(HIDOutputReport.keyboard)
             result += keyboard.takeUserActions().map(HIDOutputReport.userAction)
-            keyboard.enabled = wasEnabled
             return result
         }
-        if route == .button && (value == 0 || value == 1) {
+        if route == .button {
+            guard (1...32).contains(usage), value == 0 || value == 1 else {
+                invalidInput = true; return []
+            }
             let input = Button(device: device, usage: usage)
+            var result = advance(context: context, now: now)
+            if value == 1 {
+                guard physicalButtons.insert(input).inserted else { return result }
+            } else {
+                guard physicalButtons.remove(input) != nil else { return result }
+            }
             if endedGestures.contains(input) {
                 if value == 0 { endedGestures.remove(input) }
-                return []
+                return result
             }
             if gesture?.input == input {
-                return value == 0 ? finishGesture(interrupted: false) : []
+                if value == 0 { result += finishGesture(interrupted: false) }
+                return result
             }
-            var result = advance(context: context, now: now)
             if gesture != nil {
                 // Another physical button may collide with the mapped output.
                 // End the mapped gesture before forwarding the new button.
                 result += finishGesture(interrupted: true)
             }
             result += keyboard.interruptDeferredModifier().map(HIDOutputReport.keyboard)
-            let hadKey = !keyboard.currentReport.keys.isEmpty
             if value == 1 {
-                result += keyboard.endMappedHolds().map(HIDOutputReport.keyboard)
+                result += keyboard.prepareForPointerInput().map(HIDOutputReport.keyboard)
             }
-            if !hadKey, value == 1, auxiliary.buttonMask == 0, keyboard.currentReport.keys.isEmpty,
+            if value == 1, auxiliary.buttonMask == 0,
                let mapping = pointerMatch(usage: usage, context: context) {
                 let stroke = mapping.output
                 let physical = HIDKeyboardUsage.flags(keyboard.physicalModifierBits)
@@ -166,11 +179,15 @@ public struct HIDInputRouter {
                 let targetBits = HIDKeyboardUsage.bits(remaining | stroke.modifiers | (stroke.sides ?? 0),
                                                        preferring: keyboard.physicalModifierBits)
                 let baseline = keyboard.currentReport
-                let target = HIDKeyboardReport(modifiers: targetBits)
-                gesture = Gesture(input: input, output: stroke.code + 1, baseline: baseline, target: target, bundle: context?.bundle ?? "", path: context?.path ?? "", processID: context?.processID)
-                if baseline != target { result.append(.keyboard(target)) }
-                result += auxiliary.process(route: .button, device: device, usage: stroke.code + 1, value: 1).map(HIDOutputReport.auxiliary)
-                return result
+                let target = HIDKeyboardReport(modifiers: targetBits, keys: baseline.keys)
+                // Do not alter the flags of a keyboard chord that is still
+                // held. Identical flags need no synthetic keyboard report.
+                if baseline.keys.isEmpty || baseline == target {
+                    gesture = Gesture(input: input, output: stroke.code + 1, baseline: baseline, target: target, bundle: context?.bundle ?? "", path: context?.path ?? "", processID: context?.processID)
+                    if baseline != target { result.append(.keyboard(target)) }
+                    result += auxiliary.process(route: .button, device: device, usage: stroke.code + 1, value: 1).map(HIDOutputReport.auxiliary)
+                    return result
+                }
             }
             result += auxiliary.process(route: route, device: device, usage: usage, value: value).map(HIDOutputReport.auxiliary)
             return result
@@ -183,7 +200,14 @@ public struct HIDInputRouter {
         }
         if route == .consumer || route == .system {
             result += finishGesture(interrupted: true)
-            result += keyboard.endMappedHolds().map(HIDOutputReport.keyboard)
+            result += keyboard.prepareForPointerInput().map(HIDOutputReport.keyboard)
+        } else if value != 0 && (route == .wheel || route == .pan) {
+            // A translated mouse chord must not turn a physical scroll into
+            // a Command/Option-modified scroll.
+            if let g = gesture, g.baseline != g.target {
+                result += finishGesture(interrupted: true)
+            }
+            result += keyboard.prepareForPointerInput().map(HIDOutputReport.keyboard)
         }
         result += auxiliary.process(route: route, device: device, usage: usage, value: value).map(HIDOutputReport.auxiliary)
         return result
@@ -191,6 +215,7 @@ public struct HIDInputRouter {
 
     public mutating func removeDevice(_ device: UInt64) -> [HIDOutputReport] {
         var result = finishGesture(interrupted: true)
+        physicalButtons = physicalButtons.filter { $0.device != device }
         endedGestures = endedGestures.filter { $0.device != device }
         result += auxiliary.removeDevice(device).map(HIDOutputReport.auxiliary)
         result += keyboard.removeDevice(device).map(HIDOutputReport.keyboard)

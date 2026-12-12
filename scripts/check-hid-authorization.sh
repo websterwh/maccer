@@ -14,3 +14,8 @@ swiftc -I "$bin" -o "$out/check" \
   Sources/Maccer/HIDBackendLock.swift Sources/Maccer/HIDSessionPermit.swift \
   Sources/Maccer/HIDUserActionBroker.swift Tools/HIDPilotTests/AuthorizationSmoke.swift
 "$out/check"
+swiftc -I "$bin" -o "$out/lifecycle" \
+  "$bin"/MaccerCore.build/*.swift.o \
+  Sources/Maccer/HIDBackendLock.swift Sources/Maccer/HIDSessionPermit.swift \
+  Tests/HIDPilot/PermitLifecycleSmoke.swift
+"$out/lifecycle"

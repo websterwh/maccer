@@ -112,4 +112,59 @@ final class RuleTests: XCTestCase {
         XCTAssertEqual(result.rules[0].actions.first?.lazy, true)
         XCTAssertEqual(result.rules[1].actions.first?.value, "echo hello")
     }
+
+    func testOrderedMatcherSkipsInapplicableFocusQueryAndRetainsPriority() {
+        let input = Stroke(code: 0, modifiers: Modifiers.control)
+        var scoped = RemapRule(title: "Finder only", input: input, actions: [Action(stroke: Stroke(code: 11))])
+        scoped.conditions = [Condition(type: "focused_nontext"),
+                             Condition(type: "frontmost_application_if", bundles: ["^com[.]apple[.]finder$"])]
+        let fallback = RemapRule(title: "Fallback", input: input, actions: [Action(stroke: Stroke(code: 0, modifiers: Modifiers.command))])
+        let matcher = OrderedRuleMatcher([scoped, fallback])
+        let browser = matcher.resolve(input, bundle: "org.mozilla.firefox", path: "") { _ in
+            XCTFail("focus queried for an inapplicable application")
+            return nil
+        }
+        if case .matched(let rule) = browser { XCTAssertEqual(rule.id, fallback.id) } else { XCTFail("expected fallback") }
+        if case .matched(let rule) = matcher.resolve(input, bundle: "com.apple.finder", path: "", variable: { _ in "AXOutline" }) {
+            XCTAssertEqual(rule.id, scoped.id)
+        } else { XCTFail("expected first rule") }
+    }
+
+    func testUnavailableFocusShadowsLaterRulesAndNegativeConditions() {
+        let input = Stroke(code: 51, modifiers: Modifiers.shift)
+        var guarded = RemapRule(title: "Guarded", input: input, actions: [Action(stroke: Stroke(code: 117))])
+        guarded.conditions = [Condition(type: "variable_unless", name: HIDUserActionPolicy.focusVariable, value: "AXTextField")]
+        let fallback = RemapRule(title: "Fallback", input: input, actions: [Action(stroke: Stroke(code: 51))])
+        let matcher = OrderedRuleMatcher([guarded, fallback])
+        if case .unavailable = matcher.resolve(input, bundle: "com.apple.finder", path: "", variable: { _ in nil }) {} else {
+            XCTFail("missing focus must not satisfy variable_unless or expose a later rule")
+        }
+        if case .matched(let rule) = matcher.resolve(input, bundle: "com.apple.finder", path: "", variable: { _ in "AXTextField" }) {
+            XCTAssertEqual(rule.id, fallback.id)
+        } else { XCTFail("known nonmatching condition must permit fallback") }
+    }
+
+    func testOrderedMatcherReadsVariableOncePerEventAndRequiresPath() {
+        let input = Stroke(code: 51)
+        var first = RemapRule(title: "First", input: input, actions: [Action(stroke: Stroke(code: 117))])
+        first.conditions = [Condition(type: "variable_if", name: "state", value: "1")]
+        var second = first
+        second.id = UUID()
+        second.conditions = [Condition(type: "variable_unless", name: "state", value: "1"),
+                             Condition(type: "variable_if", name: "state", value: "0")]
+        let matcher = OrderedRuleMatcher([first, second])
+        var reads = 0
+        let result = matcher.resolve(input, bundle: "com.apple.finder", path: "") { _ in
+            reads += 1
+            return "0"
+        }
+        if case .matched(let rule) = result { XCTAssertEqual(rule.id, second.id) } else { XCTFail("expected second rule") }
+        XCTAssertEqual(reads, 1)
+        first.conditions = [Condition(type: "frontmost_application_unless", paths: ["Finder[.]app"])]
+        let pathMatcher = OrderedRuleMatcher([first, second])
+        XCTAssertTrue(pathMatcher.needsPath(for: input))
+        if case .unavailable = pathMatcher.resolve(input, bundle: "com.apple.finder", path: "", variable: { _ in "0" }) {} else {
+            XCTFail("missing path must fail closed")
+        }
+    }
 }
