@@ -13,7 +13,8 @@ final class HIDBackendLock {
         guard fd >= 0 else { return -1 }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_uid == getuid(),
-              info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+              info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_mode & 0o777 == 0o600 else {
             Darwin.close(fd)
             return -1
         }
@@ -21,7 +22,7 @@ final class HIDBackendLock {
     }
 
     func acquire() -> Bool {
-        if descriptor >= 0 { return true }
+        if descriptor >= 0 { return valid() }
         let fd = Self.openFile()
         guard fd >= 0 else { return false }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
@@ -29,7 +30,19 @@ final class HIDBackendLock {
             return false
         }
         descriptor = fd
+        guard valid() else { release(); return false }
         return true
+    }
+
+    /// A substituted lock pathname must not masquerade as continued
+    /// exclusive ownership. Keep the original lock until the tap stops.
+    func valid() -> Bool {
+        guard descriptor >= 0 else { return false }
+        var actual = stat(), named = stat()
+        return fstat(descriptor, &actual) == 0 && lstat(Self.url.path, &named) == 0 &&
+            actual.st_dev == named.st_dev && actual.st_ino == named.st_ino &&
+            actual.st_uid == getuid() && actual.st_mode & S_IFMT == S_IFREG &&
+            actual.st_nlink == 1 && actual.st_mode & 0o777 == 0o600
     }
 
     func release() {

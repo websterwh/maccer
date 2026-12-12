@@ -110,11 +110,13 @@ private final class BrokerTransport {
 private final class Pilot {
     var router: HIDInputRouter
     let transport: BrokerTransport
-    init?(rules: [RemapRule], scope: ApplicationScope, socketPath: String, owner: uid_t, appPID: pid_t) {
+    init?(rules: [RemapRule], scope: ApplicationScope, socketPath: String, owner: uid_t, appPID: pid_t,
+          registryIDs: Set<UInt64>) {
         guard let transport = BrokerTransport(
             socketPath: socketPath, owner: owner, appPID: appPID) else { return nil }
         self.transport = transport
         router = HIDInputRouter(rules: rules, allowUserActions: true, allowFinderDeletion: true, scope: scope,
+                                authorizedDevices: registryIDs,
                                 focusResolver: { transport.focus($0) })
     }
 
@@ -140,27 +142,9 @@ private final class Pilot {
 }
 
 private func loadRules(_ path: String, owner: uid_t) throws -> (rules: [RemapRule], digest: String) {
-    // The approved helper may run as root. Never follow a rules-file
-    // symlink, block opening a FIFO, or read an unbounded/special file.
-    let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-    guard fd >= 0 else { throw RuleError.invalid("Cannot open rules") }
-    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    defer { try? handle.close() }
-    var info = stat()
-    let limit = 8 * 1024 * 1024
-    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-          info.st_uid == owner, info.st_nlink == 1,
-          info.st_size >= 0, info.st_size <= limit else {
-        throw RuleError.invalid("Rules must be a regular, user-owned file")
-    }
-    var data = Data()
-    while data.count <= limit {
-        let count = min(64 * 1024, limit + 1 - data.count)
-        guard let chunk = try handle.read(upToCount: count), !chunk.isEmpty else { break }
-        data.append(chunk)
-    }
-    guard data.count <= limit else { throw RuleError.invalid("Rules too large") }
-    guard data.count <= limit, fstat(fd, &info) == 0, info.st_size == data.count else { throw RuleError.invalid("Rules changed during read") }
+    // Both sides reject mixed revisions and path replacements before
+    // interpreting or hashing the exact authorization snapshot.
+    let data = try StableRuleSnapshot.read(path: path, owner: owner)
     let result = try RuleImporter.decode(data)
     guard result.warnings.isEmpty else { throw RuleError.invalid("Invalid rules") }
     let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -177,7 +161,7 @@ if args.count == 3 && args[1] == "--check-rules" {
         let supported = rules.filter { HIDKeyboardEngine.supports($0, allowUserActions: true, allowFocus: true) || HIDInputRouter.supportsPointer($0) }.count
         let guardedDeletion = rules.filter(HIDFinderDeletionPolicy.supports).count
         print("Enabled rules: \(rules.count); structurally supported: \(supported); not supported: \(rules.count - supported)")
-        print("Additional guarded Finder deletion candidates: \(guardedDeletion) (require validated live Finder selection and permissions)")
+        print("Additional guarded Finder deletion candidates: \(guardedDeletion) (live removal disabled without atomic identity verification)")
         print("Structural compatibility only. No input devices opened and no actions executed.")
         exit(0)
     } catch {
@@ -217,7 +201,7 @@ do {
     }
     let socketPath = directory + "/actions.sock"
     guard let pilot = Pilot(rules: loaded.rules, scope: scope, socketPath: socketPath,
-                            owner: owner, appPID: appPID) else {
+                            owner: owner, appPID: appPID, registryIDs: Set(ids)) else {
         fputs("Broker identity could not be verified. No input was opened.\n", stderr)
         exit(4)
     }

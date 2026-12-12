@@ -9,15 +9,19 @@ import MaccerCore
 /// In particular HIToolbox can stall on its first/contended Secure Input
 /// query. A late or unavailable result must not authorize a remap.
 enum NativeSafetyProbe {
+    struct Health {
+        let readiness: RemappingReadiness
+        let protected: Bool
+        let observedAt: TimeInterval
+    }
+    private static let healthReader = BoundedFreshQuery<Health>(
+        label: "com.websterwh.maccer.health-status", maximumWait: 0.045)
     private static let secureReader = BoundedFreshQuery<Bool>(
         label: "com.websterwh.maccer.secure-input", maximumWait: 0.012)
     private static let permissionReader = BoundedFreshQuery<RemappingReadiness>(
         label: "com.websterwh.maccer.permission-status", maximumWait: 0.030)
     private static let activationReader = BoundedFreshQuery<Bool>(
         label: "com.websterwh.maccer.neutral-input", maximumWait: 0.030)
-    private static let foregroundReader = BoundedFreshQuery<Bool>(
-        label: "com.websterwh.maccer.protected-application", maximumWait: 0.012)
-
     static func secureInputActiveOrUnknown(deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 0.012) -> Bool {
         secureReader.read(deadline: deadline) { _ in IsSecureEventInputEnabled() } ?? true
     }
@@ -32,10 +36,23 @@ enum NativeSafetyProbe {
         } ?? RemappingReadiness(accessibility: false, listening: false, posting: false)
     }
 
-    static func protectedApplicationOrUnknown() -> Bool {
-        foregroundReader.read(deadline: ProcessInfo.processInfo.systemUptime + 0.012) { _ in
-            InputSafety.excludedApplication(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
-        } ?? true
+    /// Status sampling runs outside the event run loop and never competes
+    /// for the single-flight reader used by a physical input callback.
+    /// This is display/recovery evidence, not authorization to consume input.
+    static func health() -> Health? {
+        healthReader.read(deadline: ProcessInfo.processInfo.systemUptime + 0.045) { deadline in
+            let ax = AXIsProcessTrusted()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            let listen = CGPreflightListenEventAccess()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            let post = CGPreflightPostEventAccess()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            let excluded = InputSafety.excludedApplication(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            let protected = excluded || IsSecureEventInputEnabled()
+            return Health(readiness: .init(accessibility: ax, listening: listen, posting: post),
+                          protected: protected, observedAt: ProcessInfo.processInfo.systemUptime)
+        }
     }
 
     static func canActivate(menuTracking: Bool) -> Bool {

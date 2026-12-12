@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import XCTest
 @testable import MaccerCore
-import MaccerUserActions
+@testable import MaccerUserActions
 
 final class HIDFinderDeletionTests: XCTestCase {
     private func rule(_ code: UInt16 = 117) -> RemapRule {
@@ -53,6 +53,16 @@ final class HIDFinderDeletionTests: XCTestCase {
         XCTAssertEqual(router.process(route: .keyboard, device: 1, usage: 225, value: 0, context: context, now: 1.04), [.keyboard(.init())])
     }
 
+    func testLiveTransactionRefusesBeforeStagingWithoutIdentityBoundRemoval() throws {
+        try fixture { root in
+            let item = root.appendingPathComponent("sentinel")
+            try Data([42]).write(to: item)
+            XCTAssertThrowsError(try FinderDeletionTransaction(selection: [item]))
+            XCTAssertEqual(try Data(contentsOf: item), Data([42]))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["sentinel"])
+        }
+    }
+
     private func fixture(_ body: (URL) throws -> Void) throws {
         guard getuid() != 0 else { throw XCTSkip("GUI deletion code is deliberately disabled under root") }
         // Foundation intentionally preserves macOS's /var alias in some
@@ -73,6 +83,29 @@ final class HIDFinderDeletionTests: XCTestCase {
         var info = stat()
         return lstat(url.path, &info) == 0 ? info.st_ino : nil
     }
+    /// Disposable fixture rewrite that deliberately defeats only size+mtime
+    /// comparison, while retaining the original inode and exact mtime.
+    private func rewriteRestoringMTime(_ replacement: String, at url: URL) throws {
+        var before = stat(), after = stat()
+        guard lstat(url.path, &before) == 0,
+              replacement.utf8.count == before.st_size else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let times = [before.st_atimespec, before.st_mtimespec]
+        usleep(20_000) // APFS ctime samples must be independently observable.
+        try write(replacement, url)
+        let restored = times.withUnsafeBufferPointer {
+            utimensat(AT_FDCWD, url.path, $0.baseAddress, 0)
+        }
+        guard restored == 0, lstat(url.path, &after) == 0,
+              before.st_ino == after.st_ino, before.st_size == after.st_size,
+              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              before.st_ctimespec.tv_sec != after.st_ctimespec.tv_sec ||
+                before.st_ctimespec.tv_nsec != after.st_ctimespec.tv_nsec else {
+            throw CocoaError(.fileReadUnknown)
+        }
+    }
     private func stages(_ parent: URL) -> [URL] {
         (try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil))?
             .filter { $0.lastPathComponent.hasPrefix(".maccer-delete-") } ?? []
@@ -88,7 +121,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             try FileManager.default.createSymbolicLink(at: selected.appendingPathComponent("link"), withDestinationURL: keep)
             let second = root.appendingPathComponent("second file")
             try write("delete", second)
-            let transaction = try FinderDeletionTransaction(selection: [selected, second])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [selected, second])
             XCTAssertTrue(transaction.stillMatchesSelection([second, selected]))
             let result = transaction.execute { true }
             XCTAssertTrue(result.completed)
@@ -104,13 +137,13 @@ final class HIDFinderDeletionTests: XCTestCase {
         try fixture { root in
             let item = root.appendingPathComponent("item")
             try write("original", item)
-            XCTAssertThrowsError(try FinderDeletionTransaction(selection: [root], home: root))
-            XCTAssertThrowsError(try FinderDeletionTransaction(selection: [item, item]))
-            XCTAssertThrowsError(try FinderDeletionTransaction(selection: [root, item]))
+            XCTAssertThrowsError(try FinderDeletionTransaction(fixtureSelection: [root], home: root))
+            XCTAssertThrowsError(try FinderDeletionTransaction(fixtureSelection: [item, item]))
+            XCTAssertThrowsError(try FinderDeletionTransaction(fixtureSelection: [root, item]))
             let link = root.appendingPathComponent("link")
             try FileManager.default.createSymbolicLink(at: link, withDestinationURL: item)
-            XCTAssertThrowsError(try FinderDeletionTransaction(selection: [link]))
-            let transaction = try FinderDeletionTransaction(selection: [item])
+            XCTAssertThrowsError(try FinderDeletionTransaction(fixtureSelection: [link]))
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
             let moved = root.appendingPathComponent("original renamed")
             try FileManager.default.moveItem(at: item, to: moved)
             try write("replacement", item)
@@ -128,7 +161,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
             let item = folder.appendingPathComponent("item")
             try write("original", item)
-            let transaction = try FinderDeletionTransaction(selection: [item])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
             let moved = root.appendingPathComponent("renamed-parent")
             try FileManager.default.moveItem(at: folder, to: moved)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -138,7 +171,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: item, encoding: .utf8), "replacement")
             XCTAssertEqual(try String(contentsOf: moved.appendingPathComponent("item"), encoding: .utf8), "original")
 
-            let cancelled = try FinderDeletionTransaction(selection: [item])
+            let cancelled = try FinderDeletionTransaction(fixtureSelection: [item])
             let result = cancelled.execute { self.exists(item) }
             XCTAssertFalse(result.completed)
             XCTAssertEqual(result.removed, 0)
@@ -151,7 +184,7 @@ final class HIDFinderDeletionTests: XCTestCase {
         try fixture { root in
             let item = root.appendingPathComponent("item")
             try write("original", item)
-            let transaction = try FinderDeletionTransaction(selection: [item])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
             var inserted = false
             let result = transaction.execute {
                 if !self.exists(item) && !inserted {
@@ -172,7 +205,7 @@ final class HIDFinderDeletionTests: XCTestCase {
         try fixture { root in
             let item = root.appendingPathComponent("fixture filename")
             try write("original", item)
-            let transaction = try FinderDeletionTransaction(selection: [item])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
             let result = transaction.execute(preStageAuthorized: { false }) { true }
             XCTAssertFalse(result.completed)
             XCTAssertEqual(result.removed, 0)
@@ -187,7 +220,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             let second = root.appendingPathComponent("second")
             try write("one", first)
             try write("two", second)
-            let transaction = try FinderDeletionTransaction(selection: [first, second])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [first, second])
             var reauthorized = false
             let result = transaction.execute(preStageAuthorized: { true }, prePurgeAuthorized: {
                 XCTAssertFalse(self.exists(first))
@@ -212,7 +245,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
             let item = dir.appendingPathComponent("original")
             try write("original", item)
-            let transaction = try FinderDeletionTransaction(selection: [dir])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [dir])
             var inserted = false
             let result = transaction.execute {
                 if !inserted, let stage = self.stages(root).first,
@@ -237,7 +270,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             for index in 0..<120 {
                 try write("contents \(index)", directory.appendingPathComponent(String(format: "entry-%03d", index)))
             }
-            let transaction = try FinderDeletionTransaction(selection: [directory])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [directory])
             var checks = 0
             let result = transaction.execute {
                 checks += 1
@@ -257,7 +290,7 @@ final class HIDFinderDeletionTests: XCTestCase {
         try fixture { root in
             let file = root.appendingPathComponent("selected")
             try write("original", file)
-            let transaction = try FinderDeletionTransaction(selection: [file])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [file])
             var stagedChecks = 0
             let result = transaction.execute {
                 if !self.stages(root).isEmpty {
@@ -281,7 +314,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             let file = root.appendingPathComponent("selected")
             let saved = root.appendingPathComponent("original saved outside staging")
             try write("original", file)
-            let transaction = try FinderDeletionTransaction(selection: [file])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [file])
             var stagedChecks = 0
             var changed = false
             let result = transaction.execute {
@@ -314,7 +347,7 @@ final class HIDFinderDeletionTests: XCTestCase {
         try fixture { root in
             let selected = root.appendingPathComponent("selected")
             try write("original", selected)
-            let transaction = try FinderDeletionTransaction(selection: [selected])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [selected])
             var broadened = false
             let result = transaction.execute {
                 if !broadened, let stage = self.stages(root).first {
@@ -337,7 +370,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             let item = root.appendingPathComponent("selected")
             try write("initial", item)
             let before = try XCTUnwrap(inode(item))
-            let transaction = try FinderDeletionTransaction(selection: [item])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
             var edited = false
             let result = transaction.execute(preStageAuthorized: {
                 do {
@@ -356,12 +389,86 @@ final class HIDFinderDeletionTests: XCTestCase {
         }
     }
 
+    func testSameSizeSameMTimeEditBeforeStagingIsRejectedByCtime() throws {
+        try fixture { root in
+            let item = root.appendingPathComponent("selected")
+            try write("alpha", item)
+            let pinned = try XCTUnwrap(inode(item))
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
+            var changed = false
+            let result = transaction.execute(preStageAuthorized: {
+                do {
+                    try self.rewriteRestoringMTime("bravo", at: item)
+                    changed = true
+                    return true
+                } catch { return false }
+            }) { true }
+            XCTAssertTrue(changed)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(inode(item), pinned)
+            XCTAssertEqual(try String(contentsOf: item, encoding: .utf8), "bravo")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testSameSizeSameMTimeEditAfterStagingIsRejectedByCtime() throws {
+        try fixture { root in
+            let item = root.appendingPathComponent("selected")
+            try write("alpha", item)
+            let pinned = try XCTUnwrap(inode(item))
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
+            var changed = false
+            let result = transaction.execute {
+                if !changed, let stage = self.stages(root).first {
+                    do {
+                        try self.rewriteRestoringMTime("bravo", at: stage.appendingPathComponent("selected"))
+                        changed = true
+                    } catch { return false }
+                }
+                return true
+            }
+            XCTAssertTrue(changed)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(inode(item), pinned)
+            XCTAssertEqual(try String(contentsOf: item, encoding: .utf8), "bravo")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
+    func testSameSizeSameMTimeEditNestedInStagedDirectoryIsRejectedByCtime() throws {
+        try fixture { root in
+            let directory = root.appendingPathComponent("selected", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            let child = directory.appendingPathComponent("child")
+            try write("alpha", child)
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [directory])
+            var changed = false
+            let result = transaction.execute {
+                if !changed, let stage = self.stages(root).first {
+                    do {
+                        try self.rewriteRestoringMTime(
+                            "bravo", at: stage.appendingPathComponent("selected/child"))
+                        changed = true
+                    } catch { return false }
+                }
+                return true
+            }
+            XCTAssertTrue(changed)
+            XCTAssertFalse(result.completed)
+            XCTAssertEqual(result.removed, 0)
+            XCTAssertEqual(try String(contentsOf: child, encoding: .utf8), "bravo")
+            XCTAssertTrue(stages(root).isEmpty)
+        }
+    }
+
     func testSameInodeEditedImmediatelyBeforeUnlinkIsNotDeleted() throws {
         try fixture { root in
             let item = root.appendingPathComponent("selected")
             try write("initial", item)
             let before = try XCTUnwrap(inode(item))
-            let transaction = try FinderDeletionTransaction(selection: [item])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
             var stagedChecks = 0
             var edited = false
             let result = transaction.execute {
@@ -394,7 +501,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             for name in ["a", "b", "c"] {
                 try write(name, directory.appendingPathComponent(name))
             }
-            let transaction = try FinderDeletionTransaction(selection: [directory])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [directory])
             var cancelled = false
             let result = transaction.execute {
                 if let stage = self.stages(root).first {
@@ -424,7 +531,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             let child = directory.appendingPathComponent("child")
             try write("initial", child)
-            let transaction = try FinderDeletionTransaction(selection: [directory])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [directory])
             let result = transaction.execute(preStageAuthorized: {
                 do {
                     try FileManager.default.removeItem(at: child)
@@ -447,7 +554,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
             let item = parent.appendingPathComponent("selected")
             try write("original", item)
-            let transaction = try FinderDeletionTransaction(selection: [item])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
             let result = transaction.execute(preStageAuthorized: {
                 do {
                     try FileManager.default.moveItem(at: parent, to: renamed)
@@ -472,7 +579,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
             let selected = parent.appendingPathComponent("selected")
             try write("pinned original", selected)
-            let transaction = try FinderDeletionTransaction(selection: [selected])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [selected])
             var stagedChecks = 0
             var renamed = false
             let result = transaction.execute {
@@ -507,7 +614,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             let selected = parent.appendingPathComponent("selected", isDirectory: true)
             try FileManager.default.createDirectory(at: selected, withIntermediateDirectories: true)
             for name in ["a", "b", "c"] { try write(name, selected.appendingPathComponent(name)) }
-            let transaction = try FinderDeletionTransaction(selection: [selected])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [selected])
             var moved = false
             let result = transaction.execute {
                 if !moved, let stage = self.stages(parent).first {
@@ -543,7 +650,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             let b = root.appendingPathComponent("b")
             try write("original a", a)
             try write("original b", b)
-            let transaction = try FinderDeletionTransaction(selection: [a, b])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [a, b])
             var cancelled = false
             let result = transaction.execute {
                 if self.stages(root).count == 1 && !self.exists(a) && self.exists(b) {
@@ -572,7 +679,7 @@ final class HIDFinderDeletionTests: XCTestCase {
             }
             let last = current.appendingPathComponent("leaf")
             try write("safe", last)
-            let transaction = try FinderDeletionTransaction(selection: [selected])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [selected])
             let result = transaction.execute { true }
             XCTAssertFalse(result.completed)
             XCTAssertEqual(result.removed, 0)
@@ -585,7 +692,7 @@ final class HIDFinderDeletionTests: XCTestCase {
         try fixture { root in
             let item = root.appendingPathComponent("selected")
             try write("fixture", item)
-            let transaction = try FinderDeletionTransaction(selection: [item])
+            let transaction = try FinderDeletionTransaction(fixtureSelection: [item])
             let lock = NSLock()
             var results: [FinderDeletionTransaction.Result] = []
             DispatchQueue.concurrentPerform(iterations: 8) { _ in
@@ -619,14 +726,14 @@ final class HIDFinderDeletionTests: XCTestCase {
             try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
             let caseAlias = root.appendingPathComponent("mockhome", isDirectory: true)
             if self.exists(caseAlias) {
-                XCTAssertThrowsError(try FinderDeletionTransaction(selection: [caseAlias], home: home))
+                XCTAssertThrowsError(try FinderDeletionTransaction(fixtureSelection: [caseAlias], home: home))
             }
-            XCTAssertThrowsError(try FinderDeletionTransaction(selection: [root], home: home))
+            XCTAssertThrowsError(try FinderDeletionTransaction(fixtureSelection: [root], home: home))
             let item = root.appendingPathComponent("original")
             let alias = root.appendingPathComponent("hardlink")
             try write("fixture", item)
             try FileManager.default.linkItem(at: item, to: alias)
-            XCTAssertThrowsError(try FinderDeletionTransaction(selection: [item, alias], home: home))
+            XCTAssertThrowsError(try FinderDeletionTransaction(fixtureSelection: [item, alias], home: home))
             XCTAssertEqual(try String(contentsOf: item, encoding: .utf8), "fixture")
         }
     }

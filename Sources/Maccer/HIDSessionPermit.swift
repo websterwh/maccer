@@ -54,7 +54,7 @@ final class HIDSessionPermit {
         }
 
         let path = rulesURL.path
-        rulesData = try Self.readRules(at: path)
+        rulesData = try StableRuleSnapshot.read(path: path, owner: getuid())
         rulesDigest = Self.digest(rulesData)
         scopeData = try HIDScopeSnapshot.encode(scope)
         scopeDigest = Self.digest(scopeData)
@@ -103,41 +103,25 @@ final class HIDSessionPermit {
         SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func readRules(at path: String) throws -> Data {
-        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
-        defer { Darwin.close(fd) }
-        var info = stat()
-        let limit = 8 * 1024 * 1024
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == getuid(), info.st_nlink == 1,
-              info.st_size >= 0, info.st_size <= limit else { throw CocoaError(.fileReadUnknown) }
-        var data = Data()
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-        while data.count <= limit {
-            let next = try handle.read(upToCount: min(64 * 1024, limit + 1 - data.count)) ?? Data()
-            if next.isEmpty { break }
-            data.append(next)
-        }
-        guard data.count <= limit, fstat(fd, &info) == 0,
-              info.st_size == data.count else { throw CocoaError(.fileReadUnknown) }
-        return data
-    }
-
     /// The record is written in two stages by the helper: first its fixed
     /// width PID, then the claim marker. Read both from our original FD.
     /// No process metadata or socket contents can replace these checks.
-    private func claimedProcessLocked() -> ProcessIdentity? {
-        guard descriptor >= 0, issuedRecord.count > 1,
-              clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < expiresAt else { return nil }
+    // WindowServer and process metadata queries may block. Never hold
+    // the permit state lock across them: revocation must be able to close
+    // the kernel-owned record even while a broker query is stalled.
+    private func consoleSessionValid() -> Bool {
         var currentAudit = auditinfo_addr()
         guard getaudit_addr(&currentAudit, Int32(MemoryLayout<auditinfo_addr>.size)) == 0,
-              currentAudit.ai_asid == authorizedAuditSession else { return nil }
+              currentAudit.ai_asid == authorizedAuditSession else { return false }
         let session = CGSessionCopyCurrentDictionary() as NSDictionary?
-        guard (session?["kCGSSessionUserIDKey"] as? NSNumber)?.uint32Value == getuid(),
-              (session?["kCGSSessionOnConsoleKey"] as? Bool) == true,
-              (session?["kCGSessionLoginDoneKey"] as? Bool) == true else { return nil }
+        return (session?["kCGSSessionUserIDKey"] as? NSNumber)?.uint32Value == getuid() &&
+            (session?["kCGSSessionOnConsoleKey"] as? Bool) == true &&
+            (session?["kCGSessionLoginDoneKey"] as? Bool) == true
+    }
 
+    private func claimedPIDLocked() -> pid_t? {
+        guard descriptor >= 0, issuedRecord.count >= 12,
+              clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < expiresAt else { return nil }
         var file = stat(), named = stat()
         guard fstat(descriptor, &file) == 0, lstat(url.path, &named) == 0,
               file.st_dev == authorizedDevice, file.st_ino == authorizedInode,
@@ -155,7 +139,10 @@ final class HIDSessionPermit {
         let pidDigits = observed.dropFirst(observed.count - 11).prefix(10)
         guard pidDigits.allSatisfy({ (48...57).contains($0) }),
               let parsed = Int32(String(decoding: pidDigits, as: UTF8.self)), parsed > 0 else { return nil }
+        return parsed
+    }
 
+    private func processIdentity(_ parsed: pid_t) -> ProcessIdentity? {
         // sysctl(KERN_PROC_PID) returns start time and effective UID even
         // when macOS denies proc_pidinfo for another user's root process.
         // Keeping start time (including microseconds) prevents recycled PIDs
@@ -175,7 +162,6 @@ final class HIDSessionPermit {
         let identity = ProcessIdentity(pid: parsed,
                                        startSeconds: Int64(system.kp_proc.p_starttime.tv_sec),
                                        startMicroseconds: Int32(system.kp_proc.p_starttime.tv_usec))
-        if let authenticatedHelper, authenticatedHelper.process != identity { return nil }
 
         // BSD process details and executable paths are additional checks
         // when available; neither is guaranteed readable across UIDs. The
@@ -201,15 +187,30 @@ final class HIDSessionPermit {
         return identity
     }
 
+    private func verifiedClaim() -> ProcessIdentity? {
+        stateLock.lock()
+        let pid = claimedPIDLocked()
+        stateLock.unlock()
+        guard let pid, let identity = processIdentity(pid), consoleSessionValid() else { return nil }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard claimedPIDLocked() == pid else { return nil }
+        if let authenticatedHelper, authenticatedHelper.process != identity { return nil }
+        return identity
+    }
+
     /// Current verified claim PID. For *authorization* always additionally
     /// authenticate the accepted socket with authenticatedPeerToken(fd:).
     var claimedHelperPID: pid_t? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return claimedProcessLocked()?.pid
+        verifiedClaim()?.pid
     }
 
     var isClaimed: Bool { claimedHelperPID != nil }
+    var isRevoked: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return descriptor < 0
+    }
 
     /// Kernel-authenticated root peer on this exact claimed permit. This
     /// avoids proc_pidinfo's cross-UID access restrictions while requiring
@@ -217,9 +218,6 @@ final class HIDSessionPermit {
     /// audit token must remain byte-identical across subsequent connections.
     /// Returns nil after revocation, expiry or a changed process generation.
     func authenticatedPeerToken(fd: Int32) -> Data? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard let process = claimedProcessLocked() else { return nil }
         var uid: uid_t = 0, gid: gid_t = 0
         var peerPID: pid_t = 0
         var pidLength = socklen_t(MemoryLayout<pid_t>.size)
@@ -227,7 +225,8 @@ final class HIDSessionPermit {
         var tokenLength = socklen_t(MemoryLayout<audit_token_t>.size)
         guard getpeereid(fd, &uid, &gid) == 0, uid == 0,
               getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &pidLength) == 0,
-              pidLength == MemoryLayout<pid_t>.size, peerPID == process.pid,
+              pidLength == MemoryLayout<pid_t>.size, peerPID > 0,
+              let process = verifiedClaim(), peerPID == process.pid,
               getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenLength) == 0,
               tokenLength == MemoryLayout<audit_token_t>.size,
               let credentials = Self.decodePeerToken(token),
@@ -235,6 +234,12 @@ final class HIDSessionPermit {
               credentials.effectiveUID == 0, credentials.auditUID == getuid(),
               credentials.session == authorizedAuditSession else { return nil }
         let data = withUnsafeBytes(of: token) { Data($0) }
+        // Confirm the record again after kernel peer interrogation. A
+        // concurrently revoked permit cannot pin or authorize a new peer.
+        guard processIdentity(process.pid) == process else { return nil }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard claimedPIDLocked() == process.pid else { return nil }
         if let authenticatedHelper {
             guard authenticatedHelper.process == process,
                   authenticatedHelper.pidVersion == credentials.pidVersion,
@@ -252,9 +257,10 @@ final class HIDSessionPermit {
     /// process metadata access; no socket is reopened.
     var authenticatedHelperAlive: Bool {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        guard let authenticatedHelper else { return false }
-        return claimedProcessLocked() == authenticatedHelper.process
+        let pinned = authenticatedHelper
+        stateLock.unlock()
+        guard let pinned else { return false }
+        return verifiedClaim() == pinned.process
     }
 
     private struct PeerCredentials {

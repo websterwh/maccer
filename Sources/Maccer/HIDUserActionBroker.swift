@@ -27,6 +27,20 @@ final class HIDUserActionBroker {
     // Listener-queue only. Cleared at the next authenticated frame, even if
     // that frame is not a deletion. Never accepted for another input event.
     private var pendingFinderProof: FocusProof?
+    private let permissionProbe = BoundedFreshQuery<Bool>(
+        label: "com.websterwh.maccer.broker-permissions", maximumWait: 0.025)
+    private let launchPermissionProbe = BoundedFreshQuery<Bool>(
+        label: "com.websterwh.maccer.launch-permissions", maximumWait: 0.025)
+
+    private func permissionsValid(deadline: TimeInterval, launch: Bool = false) -> Bool {
+        (launch ? launchPermissionProbe : permissionProbe).read(deadline: deadline) { limit in
+            guard !IsSecureEventInputEnabled(), ProcessInfo.processInfo.systemUptime < limit,
+                  AXIsProcessTrusted(), ProcessInfo.processInfo.systemUptime < limit,
+                  CGPreflightListenEventAccess(), ProcessInfo.processInfo.systemUptime < limit,
+                  CGPreflightPostEventAccess(), ProcessInfo.processInfo.systemUptime < limit else { return false }
+            return !IsSecureEventInputEnabled()
+        } == true
+    }
 
     private var isActive: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -87,17 +101,22 @@ final class HIDUserActionBroker {
         guard fd >= 0 else { return }
         defer { close(fd) }
         guard isActive, HIDActionSocket.configure(fd),
-              permit.authenticatedPeerToken(fd: fd) != nil,
-              let frame = HIDActionSocket.receiveFrame(fd: fd, deadline: ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout),
+              permit.authenticatedPeerToken(fd: fd) != nil else { return }
+        guard let frame = HIDActionSocket.receiveFrame(fd: fd, deadline: ProcessInfo.processInfo.systemUptime + HIDActionSocket.timeout),
               wireSession.accept(frame, now: ProcessInfo.processInfo.systemUptime),
-              permit.authenticatedHelperAlive else { return }
+              permit.authenticatedHelperAlive else {
+            // A malformed/replayed frame from the authenticated helper is
+            // terminal, not an opportunity to continue the input session.
+            revoke()
+            return
+        }
         let deadline = frame.issuedAt + HIDActionSocket.timeout
         let previousProof = pendingFinderProof
         pendingFinderProof = nil
         switch frame.kind {
         case .startup:
-            guard !IsSecureEventInputEnabled(), AXIsProcessTrusted() else { return }
-            _ = HIDActionSocket.write(fd, bytes: [1], deadline: deadline)
+            guard permissionsValid(deadline: deadline), permit.authenticatedHelperAlive,
+                  HIDActionSocket.write(fd, bytes: [1], deadline: deadline) else { revoke(); return }
         case .cancel:
             cancelDeletion()
             _ = HIDActionSocket.write(fd, bytes: [1], deadline: deadline)
@@ -110,8 +129,9 @@ final class HIDUserActionBroker {
     private func handle(_ request: HIDUserActionRequest, fd: Int32, previousProof: FocusProof?) {
         let deadline = request.issuedAt + HIDActionSocket.timeout
         func deny() { _ = HIDActionSocket.write(fd, bytes: [0], deadline: deadline) }
+        guard permissionsValid(deadline: deadline) else { revoke(); return }
         guard isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
-              AXIsProcessTrusted(), permit.registryIDs.contains(request.deviceID),
+              permit.registryIDs.contains(request.deviceID),
               let foreground = NSWorkspace.shared.frontmostApplication,
               let bundle = foreground.bundleIdentifier, request.processID == foreground.processIdentifier
         else { deny(); return }
@@ -142,16 +162,19 @@ final class HIDUserActionBroker {
             return
         }
         guard let action = policy.authorize(request, current: context),
-              isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled(),
-              HIDActionSocket.write(fd, bytes: [1], deadline: deadline) else { deny(); return }
-        // Only an acknowledged, current, fully scoped request reaches the
-        // same unprivileged action executor used by the native backend.
-        UserSessionActionExecutor.execute(action, valid: { [weak self] in
+              isActive, permit.authenticatedHelperAlive, !IsSecureEventInputEnabled() else { deny(); return }
+        // Reserve bounded launch capacity before acknowledging receipt.
+        // An ACK is admission, never a claim that an action was executed.
+        guard let pending = UserSessionActionExecutor.prepare(action, valid: { [weak self] in
             guard let self else { return false }
-            return self.isActive && self.permit.authenticatedHelperAlive && !IsSecureEventInputEnabled() &&
+            return ProcessInfo.processInfo.systemUptime < deadline &&
+                self.isActive && self.permit.authenticatedHelperAlive &&
+                self.permissionsValid(deadline: deadline, launch: true) &&
                 NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground.processIdentifier &&
+                self.isActive && self.permit.authenticatedHelperAlive &&
                 ProcessInfo.processInfo.systemUptime < deadline
-        })
+        }), HIDActionSocket.write(fd, bytes: [1], deadline: deadline) else { deny(); return }
+        pending.start()
     }
 
     private func handleFinderDeletion(_ request: HIDUserActionRequest, context: HIDApplicationContext,
@@ -192,6 +215,7 @@ final class HIDUserActionBroker {
         active = false
         GuardedFinderAction.admission.cancel(owner: deletionOwner)
         stateLock.unlock()
+        permit.revoke()
         source.cancel()
     }
 
@@ -258,41 +282,59 @@ enum FocusedElementRole {
 }
 
 enum UserSessionActionExecutor {
-    static func execute(_ action: Action, valid: @escaping () -> Bool = { true }) {
-        guard getuid() != 0, geteuid() == getuid() else { return }
-        if action.kind == "open" {
-            let id = action.value
-            DispatchQueue.main.async {
-                guard valid() else { return }
-                guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+    private static let queue = ActionLaunchQueue(label: "com.websterwh.maccer.user-actions")
+
+    struct Pending {
+        let reservation: ActionLaunchQueue.Reservation
+        let work: () -> Void
+        @discardableResult func start() -> Bool { reservation.start(work) }
+    }
+
+    static func prepare(_ action: Action, valid: @escaping () -> Bool) -> Pending? {
+        guard getuid() != 0, geteuid() == getuid(),
+              action.kind == "open" || action.kind == "displaySleep" ||
+              action.kind == "missionControl" ||
+              (action.kind == "shell" && action.value != HIDFinderDeletionPolicy.importedCommand),
+              let reservation = queue.reserve() else { return nil }
+        return Pending(reservation: reservation, work: {
+            guard valid() else { return }
+            if action.kind == "open" {
+                // Launch Services is asynchronous. Resolve the exact same
+                // bundle URL as before, off the input run loop, and recheck
+                // authorization after that potentially blocking resolution.
+                guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: action.value),
+                      valid() else { return }
                 NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+            } else if action.kind == "displaySleep" || action.kind == "missionControl" {
+                let sleep = action.kind == "displaySleep"
+                runProcess(executable: sleep ? "/usr/bin/pmset" : "/usr/bin/open",
+                           arguments: sleep ? ["displaysleepnow"] : ["-a", "/System/Applications/Mission Control.app"], valid: valid)
+            } else if action.kind == "shell" {
+                runProcess(executable: "/bin/sh", arguments: ["-c", action.value], valid: valid)
             }
-        } else if action.kind == "displaySleep" || action.kind == "missionControl" {
-            let sleep = action.kind == "displaySleep"
-            runProcess(executable: sleep ? "/usr/bin/pmset" : "/usr/bin/open",
-                       arguments: sleep ? ["displaysleepnow"] : ["-a", "/System/Applications/Mission Control.app"], valid: valid)
-        } else if action.kind == "shell", action.value != HIDFinderDeletionPolicy.importedCommand {
-            runProcess(executable: "/bin/sh", arguments: ["-c", action.value], valid: valid)
-        }
+        })
+    }
+
+    @discardableResult
+    static func execute(_ action: Action, valid: @escaping () -> Bool) -> Bool {
+        prepare(action, valid: valid)?.start() == true
     }
 
     private static func runProcess(executable: String, arguments: [String], valid: @escaping () -> Bool) {
-        DispatchQueue.global(qos: .utility).async {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            var environment = ProcessInfo.processInfo.environment
-            let defaults = ["/opt/local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-            let inherited = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-            var seen = Set<String>()
-            environment["PATH"] = (inherited + defaults).filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: ":")
-            environment["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
-            process.environment = environment
-            process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            guard valid() else { return }
-            try? process.run()
-        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        let defaults = ["/opt/local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        let inherited = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        var seen = Set<String>()
+        environment["PATH"] = (inherited + defaults).filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: ":")
+        environment["HOME"] = FileManager.default.homeDirectoryForCurrentUser.path
+        process.environment = environment
+        process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        guard valid() else { return }
+        try? process.run()
     }
 }

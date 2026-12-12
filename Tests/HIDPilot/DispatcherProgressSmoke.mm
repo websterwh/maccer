@@ -14,7 +14,9 @@ struct MockTransport {
     void async_post_report(const reports::keyboard_input&) { calls.push_back(2); }
     void async_post_report(const reports::consumer_input&) { calls.push_back(3); }
     void async_post_report(const reports::generic_desktop_input&) { calls.push_back(4); }
-    void async_post_report(const reports::apple_vendor_top_case_input&) { calls.push_back(5); }
+    void async_post_report(const reports::apple_vendor_top_case_input& report) {
+        calls.push_back(report.keys.empty() ? 5 : 10);
+    }
     void async_virtual_hid_pointing_reset() { calls.push_back(6); }
     void async_virtual_hid_keyboard_reset() { calls.push_back(7); }
     void async_virtual_hid_pointing_terminate() { calls.push_back(8); }
@@ -90,6 +92,70 @@ int main() {
         passed &= neither.calls.empty();
     }
 
+    // The physical Fn state is an independent top-case report, not a
+    // keyboard modifier bit. Its press must precede a chord; its release
+    // must follow the keyboard's neutral/release report. Same-state
+    // updates never emit a redundant top-case transition.
+    {
+        MockTransport fn;
+        reports::keyboard_input keyboard;
+        keyboard.keys.insert(4);
+        queue_keyboard_chord(fn, keyboard, false, true);
+        queue_keyboard_chord(fn, keyboard, true, true);
+        queue_keyboard_chord(fn, keyboard, true, false);
+        queue_keyboard_chord(fn, keyboard, false, false);
+        passed &= fn.calls == std::vector<int>({10, 2, 2, 2, 5, 2});
+    }
+
+    // Equal usage code alone is not sufficient to authorize a HID callback:
+    // a cookie identifies its original report ID, element type, parent
+    // collection and bit layout. Treat changed/recycled/unrecognized
+    // cookies as invalid even when a keyboard usage appears identical.
+    {
+        ElementProvenance original {
+            .cookie = 41, .parent_cookie = 7,
+            .type = static_cast<uint32_t>(kIOHIDElementTypeInput_Button),
+            .report_id = 2, .report_size = 1, .report_count = 1,
+            .usage_page = 7, .usage = 4,
+            .logical_min = 0, .logical_max = 1,
+            .relative = false, .array = false, .route = 1
+        };
+        ElementInventory permitted {{original.cookie, original}};
+        passed &= admitted_element(permitted, original) != nullptr;
+        auto other = original;
+        other.cookie = 42;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.report_id = 3;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.parent_cookie = 9;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.report_size = 8;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.report_count = 2;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.logical_max = 255;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.type = static_cast<uint32_t>(kIOHIDElementTypeInput_Misc);
+        passed &= !admitted_element(permitted, other);
+        other = original; other.usage_page = 12;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.route = 2;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.ignored_raw_array_slot = true;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.relative = true;
+        passed &= !admitted_element(permitted, other);
+        other = original; other.array = true;
+        passed &= !admitted_element(permitted, other);
+        // Two distinct input reports may use the same HID usage, but their
+        // cookies/report IDs may never be substituted for one another.
+        other = original; other.cookie = 100; other.report_id = 3;
+        permitted.emplace(other.cookie, other);
+        passed &= admitted_element(permitted, other) != nullptr;
+        other.cookie = 41;
+        passed &= !admitted_element(permitted, other);
+    }
+
     // Exact, bounded physical provenance: changing one descriptor byte or
     // service path/USB port/firmware revision invalidates an authorized
     // snapshot. The documented 05ac:024f v1.07 K4 signature is conservatively
@@ -140,6 +206,8 @@ int main() {
         passed &= progress.start();
         passed &= progress.observe(32);
         std::this_thread::sleep_for(115ms);
+        // No new reports are needed to discover a stalled local queue.
+        passed &= !progress.healthy();
         passed &= !progress.observe(1);
         progress.stop();
         dispatcher->detach(slow_id);
@@ -150,6 +218,6 @@ int main() {
         std::fputs("FAIL: dispatcher FIFO/backpressure policy\n", stderr);
         return 1;
     }
-    std::puts("PASS: dispatcher FIFO, backpressure, neutral ordering, kernel generation and HID provenance rejection");
+    std::puts("PASS: report/Fn FIFO, backpressure, cookie/report provenance, ownership and K4 rejection");
     return 0;
 }

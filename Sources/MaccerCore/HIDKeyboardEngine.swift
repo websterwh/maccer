@@ -79,15 +79,11 @@ public struct HIDKeyboardEngine {
     }
     private struct Candidate {
         let full: CompiledRule
-        let appOnly: CompiledRule
         let supportedConditions: Bool
         let focusConditions: Bool
         let deferredShape: Bool
         init(_ rule: RemapRule) {
             full = CompiledRule(rule)
-            var scoped = rule
-            scoped.conditions = rule.conditions.filter { Self.isAppCondition($0) }
-            appOnly = CompiledRule(scoped)
             supportedConditions = rule.conditions.allSatisfy { Self.isAppCondition($0) ||
                 (($0.type == "variable_if" || $0.type == "variable_unless") && Self.localVariable($0.name)) }
             focusConditions = rule.conditions.contains(where: HIDUserActionPolicy.isFocusCondition) &&
@@ -200,11 +196,11 @@ public struct HIDKeyboardEngine {
         let input = Stroke(code: code, modifiers: context.capsLock ? Modifiers.caps : 0)
         for candidate in candidates where candidate.full.rule.matches(input) {
             let rule = candidate.full.rule
+            guard candidate.full.validPatterns else { return nil }
             if context.path.isEmpty && rule.conditions.contains(where: { !$0.paths.isEmpty }) { return nil }
-            guard candidate.appOnly.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) else { continue }
+            guard candidate.full.applicationMatches(bundle: context.bundle, path: context.path) else { continue }
             guard candidate.supportedConditions else { return nil }
-            guard candidate.full.matches(input, bundle: context.bundle, path: context.path,
-                                         variable: { variables[$0] ?? "0" }) else { continue }
+            guard candidate.full.remainingConditionsMatch(variable: { variables[$0] ?? "0" }) else { continue }
             return candidate.deferredShape ? rule : nil
         }
         return nil
@@ -218,8 +214,10 @@ public struct HIDKeyboardEngine {
     /// shortcut. A lazy hold is replayed only when needed for physical input.
     public mutating func advance(context: HIDApplicationContext?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDKeyboardReport] {
         var result: [HIDKeyboardReport] = []
-        if let previous = lastContext,
-           previous.bundle != context?.bundle || previous.path != context?.path || previous.processID != context?.processID {
+        if !enabled || (lastContext.map {
+            $0.bundle != context?.bundle || $0.path != context?.path ||
+                $0.processID != context?.processID || $0.capsLock != context?.capsLock
+        } ?? false) {
             // An old synthetic hold must not autorepeat into a new process.
             // Keep the underlying physical owner until its actual release.
             result += endMappedHolds()
@@ -280,10 +278,17 @@ public struct HIDKeyboardEngine {
         var focusRole: String?
         for candidate in candidates where candidate.full.rule.matches(input) {
             let rule = candidate.full.rule
+            guard candidate.full.validPatterns else { return passthrough(usage, device: device) }
             if context.path.isEmpty && rule.conditions.contains(where: { !$0.paths.isEmpty }) {
                 return passthrough(usage, device: device)
             }
-            guard candidate.appOnly.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) else { continue }
+            guard candidate.full.applicationMatches(bundle: context.bundle, path: context.path) else { continue }
+            // Local variables are owned by this engine; a known false local
+            // predicate can eliminate a rule before any GUI focus IPC.
+            if rule.conditions.contains(where: { condition in
+                HIDUserActionPolicy.isLocalVariable(condition) &&
+                    ((variables[condition.name] ?? "0") == condition.value) != (condition.type == "variable_if")
+            }) { continue }
             // An unsupported focus/system condition may shadow later rules.
             // Never guess it true or run a root-side shell/application action.
             if !candidate.supportedConditions {
@@ -295,8 +300,7 @@ public struct HIDKeyboardEngine {
                 // shadow lower-priority rules and must pass physical input.
                 guard let role = focusRole, HIDUserActionPolicy.validFocusRole(role) else { return passthrough(usage, device: device) }
             }
-            guard candidate.full.matches(input, bundle: context.bundle, path: context.path,
-                                         variable: { $0 == HIDUserActionPolicy.focusVariable ? (focusRole ?? "0") : (variables[$0] ?? "0") }) else { continue }
+            guard candidate.full.remainingConditionsMatch(variable: { $0 == HIDUserActionPolicy.focusVariable ? (focusRole ?? "0") : (variables[$0] ?? "0") }) else { continue }
             if userActionIDs.contains(rule.id) { return .userAction(HIDUserActionRequest(ruleID: rule.id, context: context, issuedAt: now, input: input, deviceID: device)) }
             if finderDeletionIDs.contains(rule.id) { return .userAction(HIDUserActionRequest(ruleID: rule.id, context: context, issuedAt: now, input: input, deviceID: device, purpose: .finderDeletion)) }
             guard rule.input.modifiers & (Modifiers.fn | Modifiers.caps) == 0,

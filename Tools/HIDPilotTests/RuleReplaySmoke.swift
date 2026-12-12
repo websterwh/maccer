@@ -128,6 +128,56 @@ struct RuleReplaySmoke {
             return ok
         }
 
+        // Opt-in expectations for the original Windows Keyboard for Mac profile.
+        // Use real left/right modifier usages and two simulated devices.
+        if ProcessInfo.processInfo.environment["MACCER_CHECK_SHORTCUTS"] == "1" {
+            let firefox = "org.mozilla.firefox"
+            func check(_ bundle: String, _ code: UInt16, _ bits: UInt8, mouse: Bool = false,
+                       expected: UInt16? = nil, shell: Bool = false) throws {
+                let flags = HIDKeyboardUsage.flags(bits)
+                let input = Stroke(kind: mouse ? "mouse" : "key", code: code,
+                                   modifiers: flags & Modifiers.all, sides: flags & Modifiers.sideMask)
+                let app = HIDApplicationContext(bundle: bundle, path: "/Applications/Fixture.app", processID: 42)
+                let result = matcher.resolve(input, bundle: bundle, path: app.path, variable: { _ in "0" })
+                let failure = RuleError.invalid("Unexpected shortcut decision for \(bundle), code \(code), bits \(bits)")
+                if expected != nil || shell {
+                    guard case .matched(let rule) = result,
+                          replay(rule, context: app, role: "AXTextField", cutState: "0", input: input, physicalBits: bits)
+                    else { throw failure }
+                    let actions = rule.alone.isEmpty ? rule.actions : rule.alone
+                    if shell {
+                        guard actions.count == 1, actions.first?.kind == "shell" else { throw failure }
+                    } else {
+                        guard let stroke = actions.first?.stroke, stroke.code == expected,
+                              stroke.modifiers == Modifiers.command else { throw failure }
+                    }
+                } else {
+                    guard case .noMatch = result else { throw failure }
+                    var router = HIDInputRouter(rules: rules, allowUserActions: true)
+                    let bit = bits.trailingZeroBitCount
+                    _ = router.process(route: .keyboard, device: 1, usage: UInt16(224 + bit), value: 1, context: app, now: 1)
+                    let usage = mouse ? code + 1 : HIDKeyboardUsage.usage(code)!
+                    let down = router.process(route: mouse ? .button : .keyboard, device: 2, usage: usage, value: 1, context: app, now: 1.01)
+                    guard !router.failed, down.count == 1 else { throw failure }
+                    switch down[0] {
+                    case .keyboard(let k) where !mouse && k.modifiers == bits && k.keys == [usage]: break
+                    case .auxiliary(.pointer(let p)) where mouse && p.buttons == 1: break
+                    default: throw failure
+                    }
+                }
+            }
+            for bits: UInt8 in [1, 16] {
+                for code: UInt16 in [0, 14, 9] { try check(firefox, code, bits, expected: code) }
+                for bundle in ["com.apple.Terminal", "net.kovidgoyal.kitty"] {
+                    for code: UInt16 in [0, 14] { try check(bundle, code, bits) }
+                }
+            }
+            for bits: UInt8 in [4, 64] { try check("com.apple.Terminal", 0, bits, mouse: true) }
+            try check("net.kovidgoyal.kitty", 17, 4, shell: true)
+            for code: UInt16 in [54, 55] { try check(firefox, code, 0, expected: 49) }
+            print("PASS: Firefox Ctrl+A/E/V, Terminal and Kitty Ctrl+A/E, Terminal Option-click, Kitty Option+T and both Command taps")
+        }
+
         for rule in rules {
             // The imported document uses literal bundle patterns and local
             // Finder-cut state. Unreachable means no witness in this finite

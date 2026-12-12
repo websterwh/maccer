@@ -17,7 +17,8 @@ enum GuardedFinderAction {
         let transaction: FinderDeletionTransaction
     }
     static func prepare(processID: pid_t, deadline: TimeInterval) -> Prepared? {
-        guard let first = FinderSelectionAuthority.capture(processID: processID, deadline: deadline),
+        guard FinderDeletionTransaction.supportsIdentityBoundRemoval,
+              let first = FinderSelectionAuthority.capture(processID: processID, deadline: deadline),
               let transaction = try? FinderDeletionTransaction(selection: first.urls),
               transaction.stillMatchesSelection(first.urls),
               ProcessInfo.processInfo.systemUptime < deadline else { return nil }

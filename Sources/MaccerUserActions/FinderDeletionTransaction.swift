@@ -28,23 +28,32 @@ public final class FinderDeletionTransaction {
         }
     }
 
-    /// Rename can change ctime, so a regular file's size and modification
-    /// timestamp are tracked independently of its stable inode identity.
-    /// This catches an edit to a selected file during a long scan or purge.
+    /// Track regular-file metadata changes even when another writer restores
+    /// the original size and mtime after replacing bytes. Rename can itself
+    /// update ctime, so a verified selected root file is rebased immediately
+    /// after its move into the private stage, never before that move.
     private struct FileRevision: Equatable {
         let size: off_t
         let modifiedSeconds: Int
         let modifiedNanos: Int
+        let changedSeconds: Int
+        let changedNanos: Int
         init(_ info: stat) {
             size = info.st_size
             modifiedSeconds = info.st_mtimespec.tv_sec
             modifiedNanos = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+        }
+        func sameDataAndMTime(as other: FileRevision) -> Bool {
+            size == other.size && modifiedSeconds == other.modifiedSeconds &&
+                modifiedNanos == other.modifiedNanos
         }
     }
 
     private final class Tree {
         let identity: Identity
-        let fileRevision: FileRevision?
+        var fileRevision: FileRevision?
         let children: [String: Tree]?
         init(identity: Identity, fileRevision: FileRevision? = nil, children: [String: Tree]? = nil) {
             self.identity = identity; self.fileRevision = fileRevision; self.children = children
@@ -119,7 +128,16 @@ public final class FinderDeletionTransaction {
     private let executionLock = NSLock()
     public var urls: [URL] { targets.map(\.url) }
 
-    public init(selection: [URL], home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
+    // Darwin unlinkat takes a name, with no expected inode/generation.
+    // Even a private stage cannot exclude a same-uid concurrent writer.
+    public static var supportsIdentityBoundRemoval: Bool { false }
+
+    public convenience init(selection: [URL]) throws {
+        guard Self.supportsIdentityBoundRemoval else { throw Failure.unsafe }
+        try self.init(fixtureSelection: selection)
+    }
+
+    internal init(fixtureSelection selection: [URL], home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
         guard getuid() != 0, geteuid() == getuid(), (1...64).contains(selection.count) else { throw Failure.unsafe }
         guard home.isFileURL, let resolvedHome = realpath(home.path, nil) else { throw Failure.unsafe }
         defer { free(resolvedHome) }
@@ -210,7 +228,10 @@ public final class FinderDeletionTransaction {
     }
 
     private func stage(_ target: Target) -> Bool {
-        guard target.matchesOriginalPath() else { return false }
+        // A granted Finder selection and unchanged inode do not prove that
+        // the file's bytes remain unchanged after manifest scanning.
+        guard target.matchesOriginalPath(), let tree = target.tree,
+              Self.matches(parent: target.parent, name: target.leaf, tree: tree) else { return false }
         let name = ".maccer-delete-" + UUID().uuidString.lowercased()
         guard mkdirat(target.parent, name, 0o700) == 0 else { return false }
         target.stageName = name
@@ -227,7 +248,18 @@ public final class FinderDeletionTransaction {
         // leaves a manually recoverable item without an external path log.
         // Even if the source path was exchanged between check and rename,
         // nothing is deleted until the moved object matches the pinned inode.
-        return target.matches(target.stageFD, target.leaf)
+        guard target.matches(target.stageFD, target.leaf) else { return false }
+        if let before = tree.fileRevision {
+            var stagedInfo = stat()
+            guard fstatat(target.stageFD, target.leaf, &stagedInfo, AT_SYMLINK_NOFOLLOW) == 0,
+                  Identity(stagedInfo) == tree.identity else { return false }
+            let after = FileRevision(stagedInfo)
+            guard before.sameDataAndMTime(as: after) else { return false }
+            // The verified rename may change ctime. Subsequent validation
+            // must still detect same-inode edits and metadata changes.
+            tree.fileRevision = after
+        }
+        return true
     }
 
     private func recover(_ target: Target) -> URL? {

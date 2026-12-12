@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cerrno>
 #include <limits>
+#include <map>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -164,6 +165,25 @@ void queue_neutral_shutdown(Client &client, bool keyboard, bool pointing) {
     if (keyboard) client.async_virtual_hid_keyboard_terminate();
 }
 
+// Keep Fn as an independent Apple top-case report. A newly pressed Fn must
+// precede the key chord; its release must follow the keyboard's release.
+// The actual pinned client enqueues each call in order on one dispatcher.
+// This helper is exercised with a mock client, without HID device access.
+template <typename Client>
+void queue_keyboard_chord(Client &client, const reports::keyboard_input& report,
+                          bool previously_fn, bool next_fn) {
+    if (next_fn && !previously_fn) {
+        reports::apple_vendor_top_case_input pressed;
+        pressed.keys.insert(static_cast<uint16_t>(
+            type_safe::get(pqrs::hid::usage::apple_vendor_top_case::keyboard_fn)));
+        client.async_post_report(pressed);
+    }
+    client.async_post_report(report);
+    if (!next_fn && previously_fn) {
+        client.async_post_report(reports::apple_vendor_top_case_input{});
+    }
+}
+
 // The pinned SDK accepts async_post_report into an internal dispatcher queue
 // and deliberately discards per-report errors; it offers no public backlog,
 // acknowledgement or flush operation. Never enqueue input without a finite
@@ -265,10 +285,45 @@ struct PhysicalDeviceEvidence {
 };
 std::optional<PhysicalDeviceEvidence> read_physical_evidence(IOHIDDeviceRef device);
 
+// The report descriptor is immutable evidence of available reports, but it
+// does not prove the provenance of a delivered IOHIDValue. Bind each accepted
+// input cookie to its complete decoded report identity. Do not accept another
+// element with the same usage from a different report, parent collection or
+// HID element generation.
+struct ElementProvenance {
+    IOHIDElementCookie cookie = 0;
+    IOHIDElementCookie parent_cookie = 0;
+    uint32_t type = 0;
+    uint32_t report_id = 0;
+    uint32_t report_size = 0;
+    uint32_t report_count = 0;
+    uint32_t usage_page = 0;
+    uint32_t usage = 0;
+    int64_t logical_min = 0;
+    int64_t logical_max = 0;
+    bool relative = false;
+    bool array = false;
+    int32_t route = 0;
+    bool ignored_raw_array_slot = false;
+    bool reserved_rollover_usage = false;
+
+    bool operator==(const ElementProvenance&) const = default;
+};
+using ElementInventory = std::map<IOHIDElementCookie, ElementProvenance>;
+std::optional<ElementInventory> read_element_inventory(IOHIDDeviceRef device);
+std::optional<ElementProvenance> describe_input_element(IOHIDElementRef element);
+const ElementProvenance* admitted_element(const ElementInventory& original,
+                                          const ElementProvenance& incoming) {
+    auto entry = original.find(incoming.cookie);
+    return entry != original.end() && entry->second == incoming ?
+           &entry->second : nullptr;
+}
+
 struct Device {
     uint64_t id;
     IOHIDDeviceRef ref;
     std::optional<PhysicalDeviceEvidence> evidence;
+    std::optional<ElementInventory> elements;
     bool seized = false;
     bool scheduled = false;
     Device(uint64_t value, IOHIDDeviceRef device): id(value), ref(device) {}
@@ -276,10 +331,18 @@ struct Device {
     Device& operator=(const Device&) = delete;
     bool capture() {
         evidence = read_physical_evidence(ref);
-        return evidence && evidence->registry == id && !evidence->known_opaque_k4();
+        elements = read_element_inventory(ref);
+        return evidence && evidence->registry == id && !evidence->known_opaque_k4() &&
+               elements && !elements->empty();
     }
     bool unchanged() const {
-        return evidence && read_physical_evidence(ref) == evidence;
+        return evidence && elements && read_physical_evidence(ref) == evidence &&
+               read_element_inventory(ref) == elements;
+    }
+    const ElementProvenance* approved_element(IOHIDElementRef element) const {
+        if (!element || IOHIDElementGetDevice(element) != ref || !elements) return nullptr;
+        auto description = describe_input_element(element);
+        return description ? admitted_element(*elements, *description) : nullptr;
     }
     void release() {
         if (scheduled) {
@@ -394,6 +457,54 @@ int32_t route_for(IOHIDElementRef e) {
     return maccer_hid_classify(IOHIDElementGetUsagePage(e), IOHIDElementGetUsage(e),
         IOHIDElementIsRelative(e), IOHIDElementGetLogicalMin(e), IOHIDElementGetLogicalMax(e));
 }
+std::optional<ElementProvenance> describe_input_element(IOHIDElementRef element) {
+    if (!element) return std::nullopt;
+    const auto type = IOHIDElementGetType(element);
+    if (type < kIOHIDElementTypeInput_Misc ||
+        type > kIOHIDElementTypeInput_ScanCodes) return std::nullopt;
+    ElementProvenance value;
+    value.cookie = IOHIDElementGetCookie(element);
+    auto parent = IOHIDElementGetParent(element);
+    value.parent_cookie = parent ? IOHIDElementGetCookie(parent) : 0;
+    value.type = static_cast<uint32_t>(type);
+    value.report_id = IOHIDElementGetReportID(element);
+    value.report_size = IOHIDElementGetReportSize(element);
+    value.report_count = IOHIDElementGetReportCount(element);
+    value.usage_page = IOHIDElementGetUsagePage(element);
+    value.usage = IOHIDElementGetUsage(element);
+    value.logical_min = IOHIDElementGetLogicalMin(element);
+    value.logical_max = IOHIDElementGetLogicalMax(element);
+    value.relative = IOHIDElementIsRelative(element);
+    value.array = IOHIDElementIsArray(element);
+    value.ignored_raw_array_slot = array_slot(element);
+    value.reserved_rollover_usage = reserved_keyboard(element);
+    value.route = !value.ignored_raw_array_slot && !value.reserved_rollover_usage ?
+        route_for(element) : 0;
+    return value;
+}
+std::optional<ElementInventory> read_element_inventory(IOHIDDeviceRef device) {
+    if (!device) return std::nullopt;
+    CFArrayRef elements = IOHIDDeviceCopyMatchingElements(device, nullptr, kIOHIDOptionsTypeNone);
+    if (!elements) return std::nullopt;
+    // Protect against malformed descriptors with huge synthesized arrays.
+    // A genuine keyboard may expose up to ~1,000 decoded input usages.
+    constexpr CFIndex max_elements = 2048;
+    ElementInventory inventory;
+    bool valid = CFArrayGetCount(elements) > 0 && CFArrayGetCount(elements) <= max_elements;
+    for (CFIndex i=0; valid && i<CFArrayGetCount(elements); ++i) {
+        auto element = static_cast<IOHIDElementRef>(const_cast<void*>(CFArrayGetValueAtIndex(elements, i)));
+        const auto type = IOHIDElementGetType(element);
+        if (type < kIOHIDElementTypeInput_Misc ||
+            type > kIOHIDElementTypeInput_ScanCodes) continue;
+        auto item = describe_input_element(element);
+        valid = item && item->cookie != 0 && IOHIDElementGetDevice(element) == device &&
+                (item->ignored_raw_array_slot || item->reserved_rollover_usage || item->route != 0) &&
+                inventory.emplace(item->cookie, *item).second;
+    }
+    CFRelease(elements);
+    return valid && !inventory.empty() ? std::optional<ElementInventory>(std::move(inventory)) :
+                                         std::nullopt;
+}
 bool supported_interface(IOHIDDeviceRef device, bool *pointing = nullptr, bool *keyboard_present = nullptr);
 
 IOHIDDeviceRef find_device(uint64_t wanted, bool list, std::set<uint64_t> *inventory = nullptr) {
@@ -432,23 +543,16 @@ IOHIDDeviceRef find_device(uint64_t wanted, bool list, std::set<uint64_t> *inven
 bool supported_interface(IOHIDDeviceRef device, bool *pointing, bool *keyboard_present) {
     const auto evidence = read_physical_evidence(device);
     if (!evidence || evidence->known_opaque_k4()) return false;
-    CFArrayRef elements = IOHIDDeviceCopyMatchingElements(device, nullptr, kIOHIDOptionsTypeNone);
+    auto elements = read_element_inventory(device);
     if (!elements) return false;
-    bool result = true, keyboard = false, pointer = false;
-    for (CFIndex i=0; i<CFArrayGetCount(elements); ++i) {
-        auto e = (IOHIDElementRef)CFArrayGetValueAtIndex(elements, i);
-        const auto type = IOHIDElementGetType(e);
-        if (type < kIOHIDElementTypeInput_Misc || type > kIOHIDElementTypeInput_ScanCodes) continue;
-        if (array_slot(e) || reserved_keyboard(e)) continue;
-        const auto route = route_for(e);
-        if (!route) { result = false; break; }
-        keyboard |= route == 1;
-        pointer |= route >= 4;
+    bool keyboard = false, pointer = false;
+    for (auto const &[cookie, element] : *elements) {
+        keyboard |= element.route == 1;
+        pointer |= element.route >= 4;
     }
-    CFRelease(elements);
     if (pointing) *pointing = pointer;
     if (keyboard_present) *keyboard_present = keyboard;
-    return result && (keyboard || pointer);
+    return keyboard || pointer;
 }
 bool no_keys_down(IOHIDDeviceRef device) {
     CFArrayRef elements = IOHIDDeviceCopyMatchingElements(device, nullptr, kIOHIDOptionsTypeNone);
@@ -800,18 +904,19 @@ void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef 
     // A callback may only name an element from the precise selected IOHID
     // instance. A reused/foreign device or stale registry generation must
     // never feed the remapping state machine.
-    if (!element || IOHIDElementGetDevice(element) != device->ref) {
+    const auto *approved = device->approved_element(element);
+    if (!approved) {
         lost = true;
         return;
     }
-    const auto usage = IOHIDElementGetUsage(element);
+    const auto usage = approved->usage;
     const auto v = IOHIDValueGetIntegerValue(value);
-    if (array_slot(element)) return;
-    if (reserved_keyboard(element)) {
+    if (approved->ignored_raw_array_slot) return;
+    if (approved->reserved_rollover_usage) {
         if (usage != 0 && v != 0) lost = true;
         return;
     }
-    const auto route = route_for(element);
+    const auto route = approved->route;
     if (!route || usage > 0xffff ||
         (route <= 4 ? (v != 0 && v != 1) : (v < -127 || v > 127))) { lost = true; return; }
     @autoreleasepool {
@@ -820,6 +925,11 @@ void value_changed(void *device_context, IOReturn result, void *, IOHIDValueRef 
         // a remapping decision made in an administrator process.
         const bool plain_motion = (route == 5 || route == 6) && motion_context_needed &&
             !motion_context_needed(callback_context);
+        // A pass-through input may generate no output reports, so it must
+        // still observe permit/backend revocation before entering the Swift
+        // router. Only entirely stateless relative motion may use the
+        // existing <=10ms cached ownership check.
+        if (!output_still_authorized(plain_motion)) return;
         if (!foreground.read(&bundle, &path, false, plain_motion)) { lost = true; return; }
         const auto began = std::chrono::steady_clock::now();
         context_free_motion_callback = plain_motion;
@@ -867,19 +977,7 @@ bool maccer_hid_post(uint8_t modifiers, const uint16_t *keys, size_t count, bool
     }
     const size_t submissions = 1 + (fn && !posted_fn ? 1 : 0) + (!fn && posted_fn ? 1 : 0);
     if (!report_budget.reserve(submissions)) return false;
-    // Fn is an Apple top-case HID usage, separate from the eight keyboard
-    // modifier bits. Send presses before associated keys, and release held
-    // keys before releasing Fn, preserving the intended chord boundaries.
-    if (fn && !posted_fn) {
-        reports::apple_vendor_top_case_input top_case;
-        top_case.keys.insert(static_cast<uint16_t>(type_safe::get(pqrs::hid::usage::apple_vendor_top_case::keyboard_fn)));
-        active->async_post_report(top_case);
-    }
-    active->async_post_report(report);
-    if (!fn && posted_fn) {
-        reports::apple_vendor_top_case_input neutral;
-        active->async_post_report(neutral);
-    }
+    queue_keyboard_chord(*active, report, posted_fn, fn);
     posted_fn = fn;
     return reports_submitted(submissions);
 }
@@ -1069,6 +1167,10 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
             auto next_tick = std::chrono::steady_clock::now();
             while (!interrupted && !failed && !lost && ready && transport_connected &&
                    std::chrono::steady_clock::now() < deadline) {
+                // Detect a stalled SDK dispatcher even with no subsequent
+                // physical reports; otherwise a pending 100ms marker could
+                // remain stuck indefinitely while capture idles.
+                if (!progress.healthy()) { lost = true; break; }
                 if (std::chrono::steady_clock::now() >= next_provenance_check) {
                     // The full original USB interface descriptor and service
                     // topology must remain byte-identical during capture.
@@ -1099,6 +1201,7 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
                 if (!permit.valid() || !lease.valid()) { lost = true; break; }
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
                 if (interrupted || failed || lost || !ready || !transport_connected ||
+                    !progress.healthy() ||
                     !permit.valid() || !lease.valid() ||
                     secure_input_active_or_unknown()) { lost = true; break; }
                 if (std::chrono::steady_clock::now() < next_tick) continue;
@@ -1120,7 +1223,11 @@ int maccer_hid_run(const uint64_t *wanted, size_t count, const char *session_tok
                     }
                 }
             }
-            result = (lost || failed || !ready || !transport_connected) ? 7 : 0;
+            // Permission changes at the exact deadline boundary must never
+            // be mistaken for a normally completed capture.
+            result = (lost || failed || !ready || !transport_connected ||
+                      !progress.healthy() || !permit.valid() || !lease.valid() ||
+                      !gui_console_authorized()) ? 7 : 0;
         }
         // Always unwind the entire selected set, including partial startup.
         // Release physical ownership first so a failing output connection

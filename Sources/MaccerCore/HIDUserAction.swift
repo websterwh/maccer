@@ -41,17 +41,13 @@ public struct HIDUserActionPolicy {
     private let focusRules: [UUID: CompiledRule]
     private let finderDeletionRules: [UUID: CompiledRule]
     private let ordered: [UInt16: [CompiledRule]]
-    private let orderedApps: [UUID: CompiledRule]
+    private let uniqueIDs: Set<UUID>
     public static let focusVariable = "accessibility.focused_ui_element.role_string"
 
     public init(rules: [RemapRule]) {
         let groups = Dictionary(grouping: rules, by: \.id)
         ordered = Dictionary(grouping: rules.filter { $0.enabled && $0.input.kind == "key" }.map(CompiledRule.init), by: { $0.rule.input.code })
-        orderedApps = groups.compactMapValues { group in
-            guard group.count == 1, var rule = group.first else { return nil }
-            rule.conditions = rule.conditions.filter(Self.isAppCondition)
-            return CompiledRule(rule)
-        }
+        uniqueIDs = Set(groups.compactMap { id, group in group.count == 1 ? id : nil })
         self.rules = groups.compactMapValues { group in
             guard group.count == 1, let rule = group.first, Self.supports(rule) else { return nil }
             return CompiledRule(rule)
@@ -127,14 +123,12 @@ public struct HIDUserActionPolicy {
                             focusRole: String?) -> UUID? {
         for candidate in ordered[request.input.code] ?? [] where candidate.rule.matches(request.input) {
             let conditions = candidate.rule.conditions
+            guard candidate.validPatterns, uniqueIDs.contains(candidate.rule.id) else { return nil }
             if current.path.isEmpty && conditions.contains(where: { !$0.paths.isEmpty }) { return nil }
-            // Compile app-only counterparts once in init (see orderedApps).
-            guard let scoped = orderedApps[candidate.rule.id] else { return nil }
-            if !scoped.matches(request.input, bundle: current.bundle, path: current.path, variable: { _ in "0" }) { continue }
+            if !candidate.applicationMatches(bundle: current.bundle, path: current.path) { continue }
             if conditions.contains(where: { !Self.isAppCondition($0) && !Self.isFocusCondition($0) }) { return nil }
             if conditions.contains(where: Self.isFocusCondition), focusRole == nil { return nil }
-            if candidate.matches(request.input, bundle: current.bundle, path: current.path,
-                                 variable: { $0 == Self.focusVariable ? (focusRole ?? "0") : "0" }) {
+            if candidate.remainingConditionsMatch(variable: { $0 == Self.focusVariable ? (focusRole ?? "0") : "0" }) {
                 return candidate.rule.id
             }
         }

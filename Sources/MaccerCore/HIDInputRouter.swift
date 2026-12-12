@@ -22,23 +22,22 @@ public struct HIDInputRouter {
         var bundle: String
         var path: String
         var processID: Int32?
+        var capsLock: Bool
     }
     private var keyboard: HIDKeyboardEngine
     private var auxiliary = HIDAuxiliaryEngine()
     private struct PointerCandidate {
         let full: CompiledRule
-        let appOnly: CompiledRule
         let supported: Bool
         init(_ rule: RemapRule) {
             full = CompiledRule(rule)
-            var scoped = rule
-            scoped.conditions = rule.conditions.filter { $0.type == "frontmost_application_if" || $0.type == "frontmost_application_unless" }
-            appOnly = CompiledRule(scoped)
             supported = HIDInputRouter.supportsPointer(rule)
         }
     }
     private let pointerRules: [UInt16: [PointerCandidate]]
     private let scope: ApplicationScope
+    private let authorizedDevices: Set<UInt64>?
+    private var retiredDevices: Set<UInt64> = []
     private var gesture: Gesture?
     // Physical input ownership is separate from virtual button ownership:
     // a mapped left button and a real right button on the same device may
@@ -55,10 +54,15 @@ public struct HIDInputRouter {
 
     public init(rules: [RemapRule], allowUserActions: Bool = false, allowFinderDeletion: Bool = false,
                 scope: ApplicationScope = ApplicationScope(systemWide: false, identifiers: []),
+                authorizedDevices: Set<UInt64>? = nil,
                 focusResolver: ((HIDUserActionRequest) -> String?)? = nil) {
         keyboard = HIDKeyboardEngine(rules: rules, allowUserActions: allowUserActions,
                                      allowFinderDeletion: allowFinderDeletion, focusResolver: focusResolver)
         self.scope = scope
+        self.authorizedDevices = authorizedDevices
+        if let authorizedDevices, authorizedDevices.isEmpty || authorizedDevices.count > 4 || authorizedDevices.contains(0) {
+            invalidInput = true
+        }
         pointerRules = Dictionary(grouping: rules.filter { $0.enabled && $0.input.kind == "mouse" }.map(PointerCandidate.init)) {
             $0.full.rule.input.code
         }
@@ -83,16 +87,14 @@ public struct HIDInputRouter {
         let input = Stroke(kind: "mouse", code: usage - 1, modifiers: flags & Modifiers.all, sides: flags & Modifiers.sideMask)
         for candidate in candidates where candidate.full.rule.matches(input) {
             let r = candidate.full.rule
+            guard candidate.full.validPatterns else { return nil }
             if context.path.isEmpty && r.conditions.contains(where: { !$0.paths.isEmpty }) { return nil }
+            guard candidate.full.applicationMatches(bundle: context.bundle, path: context.path) else { continue }
             // Preserve the priority of an unsupported but potentially
             // matching rule. App-only checks may eliminate it, but unknown
             // focus/variable conditions must not expose lower-priority rules.
-            if !candidate.supported {
-                if candidate.appOnly.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }) { return nil }
-                continue
-            }
-            if candidate.full.matches(input, bundle: context.bundle, path: context.path, variable: { _ in "0" }),
-               let output = r.actions.first?.stroke { return (r.input.modifiers, output) }
+            guard candidate.supported else { return nil }
+            if let output = r.actions.first?.stroke { return (r.input.modifiers, output) }
         }
         // The native app's legacy Ctrl-click scope is a separate preference,
         // not an imported rule. Only consider it after explicit rule priority.
@@ -117,7 +119,8 @@ public struct HIDInputRouter {
     public mutating func advance(context: HIDApplicationContext?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDOutputReport] {
         guard !failed, !terminated else { return [] }
         var result: [HIDOutputReport] = []
-        if let g = gesture, (g.bundle != context?.bundle || g.path != context?.path || g.processID != context?.processID) {
+        if let g = gesture, (g.bundle != context?.bundle || g.path != context?.path ||
+                              g.processID != context?.processID || g.capsLock != context?.capsLock) {
             result += finishGesture(interrupted: true)
         }
         result += keyboard.advance(context: context, now: now).map(HIDOutputReport.keyboard)
@@ -127,6 +130,10 @@ public struct HIDInputRouter {
     public mutating func process(route: HIDReportRoute, device: UInt64, usage: UInt16,
                                  value: Int64, context: HIDApplicationContext?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [HIDOutputReport] {
         guard !failed, !terminated else { return [] }
+        if let authorizedDevices, !authorizedDevices.contains(device) || retiredDevices.contains(device) {
+            invalidInput = true
+            return []
+        }
         if route == .keyboard {
             guard (4...255).contains(usage), value == 0 || value == 1 else {
                 invalidInput = true; return []
@@ -184,7 +191,7 @@ public struct HIDInputRouter {
                 // Do not alter the flags of a keyboard chord that is still
                 // held. Identical flags need no synthetic keyboard report.
                 if baseline.keys.isEmpty || baseline == target {
-                    gesture = Gesture(input: input, output: stroke.code + 1, baseline: baseline, target: target, bundle: context?.bundle ?? "", path: context?.path ?? "", processID: context?.processID)
+                    gesture = Gesture(input: input, output: stroke.code + 1, baseline: baseline, target: target, bundle: context?.bundle ?? "", path: context?.path ?? "", processID: context?.processID, capsLock: context?.capsLock ?? false)
                     if baseline != target { result.append(.keyboard(target)) }
                     result += auxiliary.process(route: .button, device: device, usage: stroke.code + 1, value: 1).map(HIDOutputReport.auxiliary)
                     return result
@@ -223,7 +230,17 @@ public struct HIDInputRouter {
 
     public mutating func removeDevice(_ device: UInt64) -> [HIDOutputReport] {
         guard !terminated else { return [] }
-        var result = finishGesture(interrupted: true)
+        if let authorizedDevices {
+            guard authorizedDevices.contains(device) else { invalidInput = true; return [] }
+            retiredDevices.insert(device)
+            // A selected interface disappearing invalidates the authorized
+            // hardware set, even if the same registry ID later reappears.
+            invalidInput = true
+        }
+        var result: [HIDOutputReport] = []
+        if let g = gesture, g.input.device == device || g.baseline != g.target {
+            result += finishGesture(interrupted: true)
+        }
         physicalButtons = physicalButtons.filter { $0.device != device }
         endedGestures = endedGestures.filter { $0.device != device }
         result += auxiliary.removeDevice(device).map(HIDOutputReport.auxiliary)
@@ -242,6 +259,7 @@ public struct HIDInputRouter {
         gesture = nil
         physicalButtons.removeAll()
         endedGestures.removeAll()
+        retiredDevices.removeAll()
         auxiliary.reset()
         let neutral = keyboard.reset()
         return [.auxiliary(.pointer(.init())), .keyboard(neutral),

@@ -17,6 +17,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let ruleStore = RuleStore()
     private var settingsWindow: NSWindow?
     private var permissionRetry: Timer?
+    private var healthGate = LatestQueryGate()
+    private let healthQueue = DispatchQueue(label: "com.websterwh.maccer.native-health", qos: .userInitiated)
+    private var healthStatus: NativeSafetyProbe.Health?
     private let permissionSectionStart = NSMenuItem.separator()
     private let permissionSectionEnd = NSMenuItem.separator()
     private let permissionHelp = NSMenuItem(title: "Permissions", action: nil, keyEquivalent: "")
@@ -247,46 +250,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if externalMode || !tap.enabled || tap.interrupted || sleeping || !sessionActive {
             tap.stop()
             permissionRetry?.invalidate(); permissionRetry = nil
-            refreshMenu()
-            return
-        }
-        let readiness = NativeSafetyProbe.readiness()
-        let protected = NativeSafetyProbe.protectedApplicationOrUnknown() || NativeSafetyProbe.secureInputActiveOrUnknown()
-        // Secure Input can suppress events without an activation notification.
-        // Treat this as suspension, not an irreversible tap interruption.
-        if !readiness.authorized || protected { tap.stop() }
-        else { tap.reconcileDisabledTap() }
-        if readiness.authorized && !protected && !tap.interrupted && !tap.isRunning { _ = tap.start() }
-        refreshMenu(readiness: readiness, knownProtected: protected)
-        if tap.interrupted {
-            permissionRetry?.invalidate(); permissionRetry = nil
         } else if permissionRetry == nil {
             // Keep a lightweight health check while native remapping is
-            // enabled. It can recover after long Secure Input sessions even
-            // if focus stays in the same application. No prompts or
-            // foreground/permission IPC on the ordinary healthy tick.
+            // enabled. Sampling is off the input run loop, including the
+            // ordinary healthy tick, so revocation without input is noticed.
             let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 guard !self.menuTracking else { return }
-                if !self.tap.isRunning || NativeSafetyProbe.secureInputActiveOrUnknown() {
-                    self.checkPermissions()
-                }
+                if let token = self.healthGate.request() { self.sampleHealth(token) }
             }
             timer.tolerance = 0.5
             permissionRetry = timer
             RunLoop.main.add(timer, forMode: .default)
         }
+        refreshMenu()
+        if let token = healthGate.request() { sampleHealth(token) }
     }
 
-    private func refreshMenu(readiness: RemappingReadiness? = nil, knownProtected: Bool? = nil) {
+    private func sampleHealth(_ token: UInt64) {
+        healthQueue.async { [weak self] in
+            let result = NativeSafetyProbe.health()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                switch self.healthGate.complete(token) {
+                case .ignored: return
+                case .superseded(let next): self.sampleHealth(next); return
+                case .accepted: break
+                }
+                // A main-run-loop stall must not turn old status into
+                // current permission. Start() still independently checks
+                // neutral input and permissions before creating a tap.
+                let fresh = result.flatMap {
+                    ProcessInfo.processInfo.systemUptime - $0.observedAt <= 0.100 ? $0 : nil
+                }
+                let old = self.healthStatus
+                let running = self.tap.isRunning
+                self.healthStatus = fresh
+                if !self.externalMode && self.tap.enabled && !self.tap.interrupted &&
+                    !self.sleeping && self.sessionActive {
+                    if fresh?.readiness.authorized == true && fresh?.protected == false {
+                        self.tap.reconcileDisabledTap()
+                        if !self.tap.interrupted && !self.tap.isRunning { _ = self.tap.start() }
+                    } else {
+                        self.tap.stop()
+                    }
+                }
+                if old?.protected != fresh?.protected || running != self.tap.isRunning ||
+                    old?.readiness.accessibility != fresh?.readiness.accessibility ||
+                    old?.readiness.listening != fresh?.readiness.listening ||
+                    old?.readiness.posting != fresh?.readiness.posting {
+                    self.refreshMenu()
+                }
+            }
+        }
+    }
+
+    private func refreshMenu() {
         // Rebuilding submenus while the menu is tracking can invalidate the
         // user's current click or selected item.
         guard !menuTracking else { return }
-        let statusReadiness = readiness ?? NativeSafetyProbe.readiness()
+        // Menu state is a display snapshot only. Never run potentially slow
+        // permission/foreground/key-state IPC while rebuilding menu items.
+        let statusReadiness = healthStatus?.readiness ?? RemappingReadiness(accessibility: false, listening: false, posting: false)
         let ax = statusReadiness.accessibility
         let listen = statusReadiness.listening
         let post = statusReadiness.posting
-        let protected = tap.isRunning && (knownProtected ?? NativeSafetyProbe.secureInputActiveOrUnknown())
+        let protected = tap.isRunning && (healthStatus?.protected ?? true)
         if independentHIDMode {
             status.title = previewRecovery?.observedHelper == true ? "Independent HID preview — hardware session" : "Independent HID preview — awaiting authorization"
         } else if externalMode {
@@ -298,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if sleeping || !sessionActive {
             status.title = "Remapping suspended"
         } else if !tap.isRunning {
-            status.title = !ax ? "Accessibility permission required" : !listen ? "Input Monitoring permission required" : !post ? "Event posting permission required" : !tap.canActivate ? "Waiting for idle input" : "Event tap unavailable — retry"
+            status.title = healthStatus == nil ? "Checking input permissions" : !ax ? "Accessibility permission required" : !listen ? "Input Monitoring permission required" : !post ? "Event posting permission required" : "Waiting for idle input — retry in Permissions"
         } else {
             if !post {
                 status.title = "Event posting permission required"
@@ -521,7 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lease.release()
         let restore = recovery.shouldRestoreNative(leaseAvailable: available, now: ProcessInfo.processInfo.systemUptime,
                                                    attempted: sessionPermit?.wasClaimed == true,
-                                                   authorizationEnded: sessionPermit == nil)
+                                                   authorizationEnded: sessionPermit == nil || sessionPermit?.isRevoked == true)
         previewRecovery = recovery
         if restore { endIndependentPreview() }
     }
@@ -559,7 +588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Independent HID — supervised preview"
-        alert.informativeText = "Select up to four supported external USB keyboard/pointer interfaces, including at least one keyboard. Leave separate working keyboard and pointer recovery inputs unselected. Stop Karabiner Core-Service first. The preview lasts at most 15 seconds. Supported configured application and shell actions run only in your normal Maccer user session; Permanent Finder deletion requires matching fresh Finder and Accessibility selections and existing Automation permission; otherwise it is refused. Maccer copies an administrator command but will not run it. Native remapping resumes when the helper exits or the authorization window expires."
+        alert.informativeText = "Select up to four supported external USB keyboard/pointer interfaces, including at least one keyboard. Leave separate working keyboard and pointer recovery inputs unselected. Stop Karabiner Core-Service first. The preview lasts at most 15 seconds. Supported configured application and shell actions run only in your normal Maccer user session; Permanent Finder deletion is unavailable because macOS cannot atomically verify identity during removal. Maccer copies an administrator command but will not run it. Native remapping resumes when the helper exits or the authorization window expires."
         let choices = NSStackView()
         choices.orientation = .vertical
         choices.alignment = .leading

@@ -27,6 +27,8 @@ jobs:
       - run: ./scripts/build-hid-pilot.sh
       - name: Verify synthetic dispatcher backpressure
         run: bash scripts/check-hid-dispatcher.sh
+      - name: Verify unprivileged broker and permit lifecycle
+        run: bash scripts/check-hid-authorization.sh
       - name: Verify reciprocal broker peer identity
         run: bash scripts/check-hid-peer.sh
       - name: Confirm privileged input cannot start without authorization
